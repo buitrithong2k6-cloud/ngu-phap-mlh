@@ -567,9 +567,6 @@ export default function App() {
                 <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
                   Luyện Ngữ Pháp Tiếng Anh — Mai Lan Hương
                 </h1>
-                <p className="text-sm sm:text-base text-slate-600 max-w-2xl">
-                  Theo dõi tỷ lệ lỗ hổng từng chuyên đề, chấm bài chuẩn hóa tự động và đối chiếu công thức giáo trình kèm trợ lý AI.
-                </p>
               </div>
               {persistStatus === true && (
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#047857] shrink-0">
@@ -616,9 +613,6 @@ export default function App() {
                 <h2 className="text-lg font-bold text-slate-900">
                   Bảng xếp hạng chuyên đề cần ôn tập
                 </h2>
-                <p className="text-xs text-slate-500">
-                  Sắp xếp giảm dần theo tỷ lệ % câu cần ôn lại
-                </p>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -656,11 +650,7 @@ export default function App() {
                           {topic.topicTitle}
                         </h3>
 
-                        {topic.description && (
-                          <p className="text-sm text-slate-600 line-clamp-2 leading-relaxed mb-5">
-                            {topic.description}
-                          </p>
-                        )}
+
                       </div>
 
                       <div className="w-full space-y-3 pt-4 border-t border-[#E2E8F0]">
