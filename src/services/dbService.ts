@@ -5,8 +5,10 @@ import type {
   GrammarQuestion,
   QuestionAttempt,
   QuestionType,
+  SessionProgressMap,
   TopicMetric,
   TopicPack,
+  TopicSessionProgress,
 } from '../types/grammar';
 import { samplePack } from '../data/sampleTopicPack';
 
@@ -15,6 +17,8 @@ const DB_VERSION = 1;
 const TOPIC_PACKS_STORE = 'topicPacks';
 const ATTEMPTS_STORE = 'attempts';
 const SEED_FLAG_KEY = 'grammarmaster_sample_seeded_v1';
+const SESSION_PROGRESS_KEY = 'grammar_master_session_progress';
+const BOOKMARKS_KEY = 'grammar_master_bookmarks';
 
 const VALID_QUESTION_TYPES: ReadonlySet<QuestionType> = new Set([
   'mcq',
@@ -683,6 +687,171 @@ export function computeFolderMetrics(
   });
 }
 
+function sanitizeDrafts(raw: unknown): Record<string, string | string[]> {
+  if (!isRecord(raw)) return {};
+  const result: Record<string, string | string[]> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof key !== 'string' || key.length === 0) continue;
+    if (typeof value === 'string') {
+      result[key] = value;
+    } else if (isStringArray(value)) {
+      result[key] = [...value];
+    }
+  }
+  return result;
+}
+
+function sanitizeTopicProgress(raw: unknown): TopicSessionProgress | null {
+  if (!isRecord(raw)) return null;
+  const lastIndex =
+    typeof raw.lastIndex === 'number' && Number.isFinite(raw.lastIndex) && raw.lastIndex >= 0
+      ? Math.floor(raw.lastIndex)
+      : 0;
+  const drafts = sanitizeDrafts(raw.drafts);
+  return { lastIndex, drafts };
+}
+
+function sanitizeSessionProgressMap(raw: unknown): SessionProgressMap {
+  if (!isRecord(raw)) return {};
+  const map: SessionProgressMap = {};
+  for (const [topicId, value] of Object.entries(raw)) {
+    if (typeof topicId !== 'string' || topicId.trim().length === 0) continue;
+    const progress = sanitizeTopicProgress(value);
+    if (progress) {
+      map[topicId.trim()] = progress;
+    }
+  }
+  return map;
+}
+
+function getAllSessionProgress(): SessionProgressMap {
+  try {
+    const raw = localStorage.getItem(SESSION_PROGRESS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return sanitizeSessionProgressMap(parsed);
+  } catch {
+    return {};
+  }
+}
+
+function saveAllSessionProgress(progressMap: SessionProgressMap): void {
+  try {
+    localStorage.setItem(SESSION_PROGRESS_KEY, JSON.stringify(progressMap));
+  } catch {
+    // Safe fallback for Safari private mode / storage restrictions
+  }
+}
+
+export function saveTopicProgress(
+  topicId: string,
+  lastIndex: number,
+  drafts: Record<string, string | string[]>
+): void {
+  if (typeof topicId !== 'string' || topicId.trim().length === 0) return;
+  const key = topicId.trim();
+  const safeIndex =
+    typeof lastIndex === 'number' && Number.isFinite(lastIndex) && lastIndex >= 0
+      ? Math.floor(lastIndex)
+      : 0;
+  const safeDrafts = sanitizeDrafts(drafts);
+
+  const current = getAllSessionProgress();
+  current[key] = {
+    lastIndex: safeIndex,
+    drafts: safeDrafts,
+  };
+  saveAllSessionProgress(current);
+}
+
+export function getTopicProgress(topicId: string): TopicSessionProgress | null {
+  if (typeof topicId !== 'string' || topicId.trim().length === 0) return null;
+  const current = getAllSessionProgress();
+  return current[topicId.trim()] ?? null;
+}
+
+export async function resetTopicProgress(topicId: string): Promise<void> {
+  if (typeof topicId !== 'string' || topicId.trim().length === 0) return;
+  const key = topicId.trim();
+
+  const current = getAllSessionProgress();
+  if (key in current) {
+    delete current[key];
+    saveAllSessionProgress(current);
+  }
+
+  const db = await getDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(ATTEMPTS_STORE, 'readwrite');
+    const attemptStore = tx.objectStore(ATTEMPTS_STORE);
+    const topicIndex = attemptStore.index('topicId');
+    const cursorReq = topicIndex.openCursor(IDBKeyRange.only(key));
+
+    cursorReq.onsuccess = (event) => {
+      const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+      if (cursor) {
+        cursor.delete();
+        cursor.continue();
+      }
+    };
+    cursorReq.onerror = () =>
+      reject(cursorReq.error ?? new Error('Lỗi xóa lịch sử làm bài của chuyên đề.'));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(tx.error ?? new Error('Lỗi đặt lại tiến trình làm bài trong IndexedDB.'));
+  });
+}
+
+function saveBookmarkedIds(ids: string[]): void {
+  try {
+    const cleaned = Array.from(
+      new Set(
+        ids
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0)
+      )
+    );
+    localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(cleaned));
+  } catch {
+    // Safe fallback for Safari private mode / storage restrictions
+  }
+}
+
+export function getBookmarkedIds(): string[] {
+  try {
+    const raw = localStorage.getItem(BOOKMARKS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(
+        parsed
+          .filter((item): item is string => typeof item === 'string')
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0)
+      )
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function isBookmarked(questionId: string): boolean {
+  if (typeof questionId !== 'string' || questionId.trim().length === 0) return false;
+  return getBookmarkedIds().includes(questionId.trim());
+}
+
+export function toggleBookmark(questionId: string): boolean {
+  if (typeof questionId !== 'string' || questionId.trim().length === 0) return false;
+  const targetId = questionId.trim();
+  const current = getBookmarkedIds();
+  const exists = current.includes(targetId);
+  const next = exists ? current.filter((id) => id !== targetId) : [...current, targetId];
+  saveBookmarkedIds(next);
+  return !exists;
+}
+
 export async function exportFullBackup(): Promise<AppBackupPayload> {
   const [topicPacks, attempts] = await Promise.all([
     getAllTopicPacks(),
@@ -694,6 +863,8 @@ export async function exportFullBackup(): Promise<AppBackupPayload> {
     exportedAt: Date.now(),
     topicPacks,
     attempts,
+    bookmarks: getBookmarkedIds(),
+    sessionProgress: getAllSessionProgress(),
   };
 }
 
@@ -730,6 +901,29 @@ export async function importFullBackup(rawJson: unknown): Promise<void> {
     validatedAttempts.push(att);
   }
 
+  let validatedBookmarks: string[] | undefined;
+  if (parsedUnknown.bookmarks !== undefined) {
+    if (!Array.isArray(parsedUnknown.bookmarks)) {
+      throw new Error('Danh sách đánh dấu (bookmarks) trong bản sao lưu không hợp lệ.');
+    }
+    validatedBookmarks = Array.from(
+      new Set(
+        parsedUnknown.bookmarks
+          .filter((item): item is string => typeof item === 'string')
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0)
+      )
+    );
+  }
+
+  let validatedSessionProgress: SessionProgressMap | undefined;
+  if (parsedUnknown.sessionProgress !== undefined) {
+    if (!isRecord(parsedUnknown.sessionProgress)) {
+      throw new Error('Tiến trình làm bài (sessionProgress) trong bản sao lưu không hợp lệ.');
+    }
+    validatedSessionProgress = sanitizeSessionProgressMap(parsedUnknown.sessionProgress);
+  }
+
   const db = await getDB();
 
   await new Promise<void>((resolve, reject) => {
@@ -750,6 +944,13 @@ export async function importFullBackup(rawJson: unknown): Promise<void> {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('Lỗi khôi phục dữ liệu từ bản sao lưu.'));
   });
+
+  if (validatedBookmarks !== undefined) {
+    saveBookmarkedIds(validatedBookmarks);
+  }
+  if (validatedSessionProgress !== undefined) {
+    saveAllSessionProgress(validatedSessionProgress);
+  }
 
   markSampleSeeded();
 }

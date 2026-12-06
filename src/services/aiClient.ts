@@ -17,6 +17,22 @@ export interface DiagnoseResponse {
   answer: string;
 }
 
+export interface WrongMistakeItem {
+  prompt: string;
+  userAnswer: string | string[];
+  correctAnswer: string | string[];
+  explanation: string;
+}
+
+export interface SummarizeMistakesRequest {
+  topicTitle: string;
+  wrongItems: WrongMistakeItem[];
+}
+
+export interface SummarizeMistakesResponse {
+  summary: string;
+}
+
 const PRIMARY_MODELS = [
   'gemini-3.1-flash-lite-preview',
   'gemini-3.1-flash-lite',
@@ -84,7 +100,54 @@ ${historyBlock}`.trim();
   };
 }
 
-async function callBrowserGeminiFallback(payload: DiagnoseRequest): Promise<DiagnoseResponse> {
+function formatBrowserAnswerValue(val: unknown): string {
+  if (Array.isArray(val)) {
+    return val.map((item) => String(item ?? '').trim()).join(' | ');
+  }
+  if (typeof val === 'string') {
+    return val.trim() || '(bỏ trống)';
+  }
+  return String(val ?? '').trim() || '(bỏ trống)';
+}
+
+function buildBrowserSummarizeMistakesPrompt(payload: SummarizeMistakesRequest): {
+  systemInstruction: string;
+  prompt: string;
+} {
+  const systemInstruction =
+    'Bạn là trợ lý giảng dạy ngữ pháp tiếng Anh theo giáo trình Mai Lan Hương. Trả lời bằng tiếng Việt ngắn gọn, rõ công thức, đúng trọng tâm và dễ nhớ.';
+
+  const topicTitle = payload.topicTitle.trim() || 'Bài luyện tập ngữ pháp';
+  const formattedItems = payload.wrongItems
+    .map((item, idx) => {
+      return [
+        `Câu ${idx + 1}: ${item.prompt}`,
+        `- Đáp án của học sinh: ${formatBrowserAnswerValue(item.userAnswer)}`,
+        `- Đáp án đúng: ${formatBrowserAnswerValue(item.correctAnswer)}`,
+        `- Giải thích gốc: ${item.explanation || '(không có)'}`,
+      ].join('\n');
+    })
+    .join('\n\n');
+
+  const prompt = `
+Chuyên đề: ${topicTitle}
+Số câu làm sai: ${payload.wrongItems.length}
+
+Danh sách các câu sai:
+${formattedItems}
+
+Hãy phân tích ngắn gọn bằng tiếng Việt theo đúng 2 phần rõ ràng:
+1. Các lỗi sai phổ biến nhất mà người dùng hay lặp lại trong bài vừa làm.
+2. 2–3 điểm ngữ pháp cốt lõi cần ôn kỹ lại kèm ví dụ ngắn minh họa cho từng điểm.
+`.trim();
+
+  return { systemInstruction, prompt };
+}
+
+async function callBrowserGeminiText(
+  systemInstruction: string,
+  prompt: string
+): Promise<string> {
   const apiKey = getStoredApiKey();
   if (!apiKey) {
     throw new Error('Chưa cấu hình Gemini API Key. Vui lòng nhập API Key cá nhân trong mục Cài đặt.');
@@ -96,7 +159,6 @@ async function callBrowserGeminiFallback(payload: DiagnoseRequest): Promise<Diag
     : BROWSER_MODEL_CHAIN;
 
   const ai = new GoogleGenAI({ apiKey });
-  const { systemInstruction, prompt } = buildBrowserDiagnosePrompt(payload);
 
   let lastError: unknown = null;
 
@@ -108,7 +170,7 @@ async function callBrowserGeminiFallback(payload: DiagnoseRequest): Promise<Diag
         config: { systemInstruction },
       });
       if (response && typeof response.text === 'string' && response.text.trim().length > 0) {
-        return { answer: response.text };
+        return response.text;
       }
     } catch (err: unknown) {
       lastError = err;
@@ -123,6 +185,23 @@ async function callBrowserGeminiFallback(payload: DiagnoseRequest): Promise<Diag
   throw lastError instanceof Error
     ? new Error(`Không thể kết nối trực tiếp tới Gemini AI: ${lastError.message}`)
     : new Error('Không thể kết nối tới các model Gemini (3.1 / 3.5). Vui lòng thử lại sau.');
+}
+
+async function callBrowserGeminiFallback(payload: DiagnoseRequest): Promise<DiagnoseResponse> {
+  const { systemInstruction, prompt } = buildBrowserDiagnosePrompt(payload);
+  const answer = await callBrowserGeminiText(systemInstruction, prompt);
+  return { answer };
+}
+
+async function callBrowserSummarizeMistakesFallback(
+  payload: SummarizeMistakesRequest
+): Promise<SummarizeMistakesResponse> {
+  if (!Array.isArray(payload.wrongItems) || payload.wrongItems.length === 0) {
+    throw new Error('Thiếu danh sách câu sai để AI tổng kết.');
+  }
+  const { systemInstruction, prompt } = buildBrowserSummarizeMistakesPrompt(payload);
+  const summary = await callBrowserGeminiText(systemInstruction, prompt);
+  return { summary };
 }
 
 export async function postAiJson<TReq, TRes>(
@@ -148,12 +227,22 @@ export async function postAiJson<TReq, TRes>(
     if (endpoint.endsWith('/api/ai/diagnose')) {
       return (await callBrowserGeminiFallback(payload as unknown as DiagnoseRequest)) as unknown as TRes;
     }
+    if (endpoint.endsWith('/api/ai/summarize-mistakes')) {
+      return (await callBrowserSummarizeMistakesFallback(
+        payload as unknown as SummarizeMistakesRequest
+      )) as unknown as TRes;
+    }
     throw new Error('Không thể kết nối tới máy chủ AI. Vui lòng kiểm tra kết nối mạng.');
   }
 
   if (response.status === 404 || response.status === 405) {
     if (endpoint.endsWith('/api/ai/diagnose')) {
       return (await callBrowserGeminiFallback(payload as unknown as DiagnoseRequest)) as unknown as TRes;
+    }
+    if (endpoint.endsWith('/api/ai/summarize-mistakes')) {
+      return (await callBrowserSummarizeMistakesFallback(
+        payload as unknown as SummarizeMistakesRequest
+      )) as unknown as TRes;
     }
     throw new Error('Không tìm thấy dịch vụ AI trên máy chủ tĩnh.');
   }
@@ -179,4 +268,12 @@ export async function postAiJson<TReq, TRes>(
 export async function diagnoseGrammar(payload: DiagnoseRequest): Promise<string> {
   const res = await postAiJson<DiagnoseRequest, DiagnoseResponse>('/api/ai/diagnose', payload);
   return res.answer;
+}
+
+export async function summarizeMistakes(payload: SummarizeMistakesRequest): Promise<string> {
+  const res = await postAiJson<SummarizeMistakesRequest, SummarizeMistakesResponse>(
+    '/api/ai/summarize-mistakes',
+    payload
+  );
+  return res.summary;
 }

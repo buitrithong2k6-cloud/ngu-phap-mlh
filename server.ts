@@ -20,6 +20,18 @@ export interface DiagnoseRequestPayload {
   chatHistory?: ChatHistoryMessage[];
 }
 
+export interface WrongMistakeItem {
+  prompt: string;
+  userAnswer: string | string[];
+  correctAnswer: string | string[];
+  explanation: string;
+}
+
+export interface SummarizeMistakesRequestPayload {
+  topicTitle: string;
+  wrongItems: WrongMistakeItem[];
+}
+
 export function resolveGeminiClient(req: Request): GoogleGenAI | null {
   const customKey = req.header('x-gemini-api-key')?.trim();
   const envKey = process.env.GEMINI_API_KEY?.trim();
@@ -28,7 +40,14 @@ export function resolveGeminiClient(req: Request): GoogleGenAI | null {
   if (!apiKey) {
     return null;
   }
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
 }
 
 function buildDiagnosePrompt(body: DiagnoseRequestPayload): {
@@ -62,6 +81,67 @@ ${historyBlock}`.trim();
     systemInstruction,
     prompt: `${baseContext}\n\nHãy phân tích ngắn gọn bằng tiếng Việt:\n1. Vì sao đáp án của học sinh đúng hoặc sai.\n2. Công thức ngữ pháp cốt lõi áp dụng cho câu này.\n3. Lưu ý nhanh để không mắc lỗi tương tự.`,
   };
+}
+
+function formatAnswerValue(val: unknown): string {
+  if (Array.isArray(val)) {
+    return val.map((item) => String(item ?? '').trim()).join(' | ');
+  }
+  if (typeof val === 'string') {
+    return val.trim() || '(bỏ trống)';
+  }
+  return String(val ?? '').trim() || '(bỏ trống)';
+}
+
+function buildSummarizeMistakesPrompt(body: SummarizeMistakesRequestPayload): {
+  systemInstruction: string;
+  prompt: string;
+} {
+  const systemInstruction =
+    'Bạn là trợ lý giảng dạy ngữ pháp tiếng Anh theo giáo trình Mai Lan Hương. Trả lời bằng tiếng Việt ngắn gọn, rõ công thức, đúng trọng tâm và dễ nhớ.';
+
+  const topicTitle = body.topicTitle.trim() || 'Bài luyện tập ngữ pháp';
+  const formattedItems = body.wrongItems
+    .map((item, idx) => {
+      return [
+        `Câu ${idx + 1}: ${item.prompt}`,
+        `- Đáp án của học sinh: ${formatAnswerValue(item.userAnswer)}`,
+        `- Đáp án đúng: ${formatAnswerValue(item.correctAnswer)}`,
+        `- Giải thích gốc: ${item.explanation || '(không có)'}`,
+      ].join('\n');
+    })
+    .join('\n\n');
+
+  const prompt = `
+Chuyên đề: ${topicTitle}
+Số câu làm sai: ${body.wrongItems.length}
+
+Danh sách các câu sai:
+${formattedItems}
+
+Hãy phân tích ngắn gọn bằng tiếng Việt theo đúng 2 phần rõ ràng:
+1. Các lỗi sai phổ biến nhất mà người dùng hay lặp lại trong bài vừa làm.
+2. 2–3 điểm ngữ pháp cốt lõi cần ôn kỹ lại kèm ví dụ ngắn minh họa cho từng điểm.
+`.trim();
+
+  return { systemInstruction, prompt };
+}
+
+function handleAiRouteError(res: Response, err: unknown, routePath: string): void {
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : 500;
+  const message =
+    err instanceof Error ? err.message : 'Lỗi kết nối tới Gemini AI. Vui lòng thử lại sau.';
+
+  console.error(`API ${routePath} error:`, err);
+  res.status(status >= 400 && status < 600 ? status : 500).json({
+    error:
+      status === 401 || status === 403
+        ? 'Gemini API Key không hợp lệ hoặc đã hết quyền truy cập. Vui lòng kiểm tra lại trong mục Cài đặt.'
+        : message,
+  });
 }
 
 async function startServer() {
@@ -100,20 +180,74 @@ async function startServer() {
 
       res.json({ answer });
     } catch (err: unknown) {
-      const status =
-        typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
-          ? (err as { status: number }).status
-          : 500;
-      const message =
-        err instanceof Error ? err.message : 'Lỗi kết nối tới Gemini AI. Vui lòng thử lại sau.';
+      handleAiRouteError(res, err, '/api/ai/diagnose');
+    }
+  });
 
-      console.error('API /api/ai/diagnose error:', err);
-      res.status(status >= 400 && status < 600 ? status : 500).json({
-        error:
-          status === 401 || status === 403
-            ? 'Gemini API Key không hợp lệ hoặc đã hết quyền truy cập. Vui lòng kiểm tra lại trong mục Cài đặt.'
-            : message,
+  app.post('/api/ai/summarize-mistakes', async (req: Request, res: Response) => {
+    try {
+      const ai = resolveGeminiClient(req);
+      if (!ai) {
+        res.status(401).json({
+          error: 'Chưa cấu hình Gemini API Key. Vui lòng nhập API Key cá nhân trong mục Cài đặt.',
+        });
+        return;
+      }
+
+      const body = req.body as Partial<SummarizeMistakesRequestPayload> | undefined;
+      if (!body || !Array.isArray(body.wrongItems) || body.wrongItems.length === 0) {
+        res.status(400).json({
+          error: 'Thiếu danh sách câu sai để AI tổng kết.',
+        });
+        return;
+      }
+
+      const sanitizedItems: WrongMistakeItem[] = body.wrongItems
+        .filter(
+          (item): item is WrongMistakeItem =>
+            typeof item === 'object' &&
+            item !== null &&
+            typeof item.prompt === 'string' &&
+            item.prompt.trim().length > 0
+        )
+        .map((item) => ({
+          prompt: item.prompt.trim(),
+          userAnswer:
+            typeof item.userAnswer === 'string' || Array.isArray(item.userAnswer)
+              ? item.userAnswer
+              : '',
+          correctAnswer:
+            typeof item.correctAnswer === 'string' || Array.isArray(item.correctAnswer)
+              ? item.correctAnswer
+              : '',
+          explanation: typeof item.explanation === 'string' ? item.explanation : '',
+        }));
+
+      if (sanitizedItems.length === 0) {
+        res.status(400).json({
+          error: 'Danh sách câu sai không hợp lệ.',
+        });
+        return;
+      }
+
+      const topicTitle =
+        typeof body.topicTitle === 'string' && body.topicTitle.trim().length > 0
+          ? body.topicTitle.trim()
+          : 'Bài luyện tập ngữ pháp';
+
+      const { systemInstruction, prompt } = buildSummarizeMistakesPrompt({
+        topicTitle,
+        wrongItems: sanitizedItems,
       });
+
+      const summary = await generateWithFallback(ai, {
+        contents: prompt,
+        config: { systemInstruction },
+      });
+
+      res.json({ summary });
+    } catch (err: unknown) {
+      handleAiRouteError(res, err, '/api/ai/summarize-mistakes');
     }
   });
 

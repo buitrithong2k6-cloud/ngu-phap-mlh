@@ -3,14 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect, useCallback, Fragment } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo, Fragment } from 'react';
 import {
   BookOpen, CheckCircle2, XCircle, Settings, Download, Upload,
   ShieldCheck, ArrowRight, RotateCcw, Send, Check,
-  Menu, X, MessageSquareText, ArrowLeft,
-  Folder, FolderOpen, FolderPlus, Pencil, Trash2, FolderInput
+  Menu, X, MessageSquareText, ArrowLeft, ChevronDown, Bookmark,
+  Folder, FolderOpen, FolderPlus, Pencil, Trash2, FolderInput,
+  LayoutGrid, Star, ClipboardCheck
 } from 'lucide-react';
 import type {
+  AttemptStatus,
   TopicPack,
   QuestionAttempt,
   TopicMetric,
@@ -34,6 +36,11 @@ import {
   createFolder,
   renameTopicPack,
   deleteTopicPack,
+  getBookmarkedIds,
+  toggleBookmark,
+  getTopicProgress,
+  saveTopicProgress,
+  resetTopicProgress,
 } from './services/dbService';
 import { gradeQuestion, type GradeResult } from './services/gradingEngine';
 import {
@@ -44,12 +51,21 @@ import {
   setStoredModelId,
   clearStoredModelId,
 } from './services/apiKeyStorage';
-import { diagnoseGrammar, type ChatHistoryMessage } from './services/aiClient';
+import {
+  diagnoseGrammar,
+  summarizeMistakes,
+  type ChatHistoryMessage,
+  type WrongMistakeItem,
+} from './services/aiClient';
+import FormattedAiText from './components/FormattedAiText';
+import QuestionNavigatorModal from './components/QuestionNavigatorModal';
+import ResetTopicModal from './components/ResetTopicModal';
+import PracticeCompletionSummary from './components/PracticeCompletionSummary';
 
 export default function App() {
   const [topics, setTopics] = useState<TopicPack[]>([]);
   const [attempts, setAttempts] = useState<QuestionAttempt[]>([]);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'practice' | 'review' | 'backup' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'practice' | 'review' | 'bookmarks'>('dashboard');
   const [selectedTopic, setSelectedTopic] = useState<TopicPack | null>(null);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
 
@@ -67,6 +83,16 @@ export default function App() {
   const [aiPrompt, setAiPrompt] = useState<string>('');
   const [aiChatHistory, setAiChatHistory] = useState<ChatHistoryMessage[]>([]);
   const [showAiPanel, setShowAiPanel] = useState(false);
+
+  // Practice UX Enhancement State (Progress, Navigator, Reset, Completion Summary)
+  const [sessionDrafts, setSessionDrafts] = useState<Record<string, string | string[]>>({});
+  const [showNavigatorModal, setShowNavigatorModal] = useState(false);
+  const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
+  const [isResettingTopic, setIsResettingTopic] = useState(false);
+  const [showCompletionSummary, setShowCompletionSummary] = useState(false);
+  const [mistakeSummaryLoading, setMistakeSummaryLoading] = useState(false);
+  const [mistakeSummaryText, setMistakeSummaryText] = useState('');
+  const [mistakeSummaryError, setMistakeSummaryError] = useState('');
 
   // Settings & Backup State
   const [apiKeyInput, setApiKeyInput] = useState('');
@@ -105,8 +131,12 @@ export default function App() {
   const [renameTopicError, setRenameTopicError] = useState('');
   const [deletingTopic, setDeletingTopic] = useState<TopicPack | null>(null);
 
-  // Mobile menu toggle
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  // Header mode dropdown, floating tools menu & floating tool modals
+  const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const [activeToolModal, setActiveToolModal] = useState<'settings' | 'backup' | null>(null);
+  const [bookmarkedIds, setBookmarkedIds] = useState<string[]>(() => getBookmarkedIds());
+  const modeDropdownRef = useRef<HTMLDivElement | null>(null);
 
   const loadData = async () => {
     const [loadedTopics, loadedAttempts] = await Promise.all([
@@ -115,6 +145,7 @@ export default function App() {
     ]);
     setTopics(loadedTopics);
     setAttempts(loadedAttempts);
+    setBookmarkedIds(getBookmarkedIds());
     setFolderRevision((prev) => prev + 1);
   };
 
@@ -124,6 +155,41 @@ export default function App() {
     setModelIdInput(getStoredModelId());
     void requestPersistentStorage().then((res) => setPersistStatus(res));
   }, []);
+
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        modeDropdownOpen &&
+        modeDropdownRef.current &&
+        !modeDropdownRef.current.contains(event.target as Node)
+      ) {
+        setModeDropdownOpen(false);
+      }
+    };
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (showResetConfirmModal) {
+          setShowResetConfirmModal(false);
+        } else if (showNavigatorModal) {
+          setShowNavigatorModal(false);
+        } else if (activeToolModal) {
+          setActiveToolModal(null);
+        } else if (toolsMenuOpen) {
+          setToolsMenuOpen(false);
+        } else if (modeDropdownOpen) {
+          setModeDropdownOpen(false);
+        }
+      }
+    };
+
+    document.addEventListener('mousedown', handleOutsideClick);
+    window.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      window.removeEventListener('keydown', handleEscape);
+    };
+  }, [modeDropdownOpen, toolsMenuOpen, activeToolModal, showNavigatorModal, showResetConfirmModal]);
 
   void folderRevision;
   const topicMetrics: TopicMetric[] = computeTopicMetrics(topics, attempts);
@@ -163,11 +229,54 @@ export default function App() {
     setAiPrompt('');
   }, []);
 
-  const startTopicPractice = (topic: TopicPack, questionIdx = 0) => {
+  const applyQuestionDraft = useCallback(
+    (question: GrammarQuestion | undefined, drafts: Record<string, string | string[]>) => {
+      resetQuestionState();
+      if (!question) return;
+      const draft = drafts[question.id];
+      if (draft === undefined) return;
+      if (question.type === 'mcq' && typeof draft === 'string') {
+        setUserAnswerMCQ(draft);
+      } else if (question.type === 'fill_blank' && Array.isArray(draft)) {
+        setUserAnswerFill([...draft]);
+      } else if (question.type === 'rewrite' && typeof draft === 'string') {
+        setUserAnswerRewrite(draft);
+      }
+    },
+    [resetQuestionState]
+  );
+
+  const persistSessionProgress = useCallback(
+    (topicId: string, index: number, drafts: Record<string, string | string[]>) => {
+      if (topicId.startsWith('__')) return;
+      saveTopicProgress(topicId, index, drafts);
+    },
+    []
+  );
+
+  const startTopicPractice = (topic: TopicPack, explicitIndex?: number) => {
+    const savedProgress = !topic.topicId.startsWith('__')
+      ? getTopicProgress(topic.topicId)
+      : null;
+    const initialDrafts = savedProgress?.drafts ?? {};
+    const rawIdx =
+      explicitIndex !== undefined ? explicitIndex : (savedProgress?.lastIndex ?? 0);
+    const clampedIdx =
+      topic.questions.length > 0
+        ? Math.max(0, Math.min(rawIdx, topic.questions.length - 1))
+        : 0;
+
     setQuestionOriginTopicMap({});
     setSelectedTopic(topic);
-    setCurrentQuestionIndex(questionIdx);
-    resetQuestionState();
+    setSessionDrafts(initialDrafts);
+    setCurrentQuestionIndex(clampedIdx);
+    setShowNavigatorModal(false);
+    setShowResetConfirmModal(false);
+    setShowCompletionSummary(false);
+    setMistakeSummaryText('');
+    setMistakeSummaryError('');
+    applyQuestionDraft(topic.questions[clampedIdx], initialDrafts);
+    persistSessionProgress(topic.topicId, clampedIdx, initialDrafts);
     setActiveTab('practice');
   };
 
@@ -204,7 +313,13 @@ export default function App() {
 
     setQuestionOriginTopicMap(originMap);
     setSelectedTopic(reviewPack);
+    setSessionDrafts({});
     setCurrentQuestionIndex(0);
+    setShowNavigatorModal(false);
+    setShowResetConfirmModal(false);
+    setShowCompletionSummary(false);
+    setMistakeSummaryText('');
+    setMistakeSummaryError('');
     resetQuestionState();
     setActiveTab('practice');
   };
@@ -308,6 +423,228 @@ export default function App() {
   const currentQuestion: GrammarQuestion | undefined =
     selectedTopic?.questions[currentQuestionIndex];
 
+  const bookmarkedSet = useMemo(() => new Set(bookmarkedIds), [bookmarkedIds]);
+
+  const practiceAttemptMap = useMemo(() => {
+    const map = new Map<string, QuestionAttempt>();
+    for (const att of attempts) {
+      map.set(`${att.topicId}::${att.questionId}`, att);
+    }
+    return map;
+  }, [attempts]);
+
+  const getPracticeQuestionAttempt = useCallback(
+    (question: GrammarQuestion): QuestionAttempt | undefined => {
+      if (!selectedTopic) return undefined;
+      const resolvedTopicId = questionOriginTopicMap[question.id] ?? selectedTopic.topicId;
+      return practiceAttemptMap.get(`${resolvedTopicId}::${question.id}`);
+    },
+    [selectedTopic, questionOriginTopicMap, practiceAttemptMap]
+  );
+
+  const getPracticeQuestionStatus = useCallback(
+    (question: GrammarQuestion): AttemptStatus => {
+      return getPracticeQuestionAttempt(question)?.status ?? 'unanswered';
+    },
+    [getPracticeQuestionAttempt]
+  );
+
+  const practiceSummaryStats = useMemo(() => {
+    if (!selectedTopic) {
+      return {
+        totalQuestions: 0,
+        answeredCount: 0,
+        correctCount: 0,
+        wrongCount: 0,
+        accuracyPercent: 0,
+        wrongEntries: [] as Array<{ question: GrammarQuestion; attempt: QuestionAttempt }>,
+      };
+    }
+
+    let answeredCount = 0;
+    let correctCount = 0;
+    let wrongCount = 0;
+    const wrongEntries: Array<{ question: GrammarQuestion; attempt: QuestionAttempt }> = [];
+
+    for (const q of selectedTopic.questions) {
+      const att = getPracticeQuestionAttempt(q);
+      if (att && att.status !== 'unanswered') {
+        answeredCount += 1;
+        if (att.status === 'correct') {
+          correctCount += 1;
+        } else if (att.status === 'wrong') {
+          wrongCount += 1;
+          wrongEntries.push({ question: q, attempt: att });
+        }
+      }
+    }
+
+    const accuracyPercent =
+      answeredCount > 0 ? Math.round((correctCount / answeredCount) * 100) : 0;
+
+    return {
+      totalQuestions: selectedTopic.questions.length,
+      answeredCount,
+      correctCount,
+      wrongCount,
+      accuracyPercent,
+      wrongEntries,
+    };
+  }, [selectedTopic, getPracticeQuestionAttempt]);
+
+  const isAllQuestionsAnswered =
+    Boolean(selectedTopic) &&
+    practiceSummaryStats.totalQuestions > 0 &&
+    practiceSummaryStats.answeredCount === practiceSummaryStats.totalQuestions;
+
+  const updateDraftForCurrentQuestion = useCallback(
+    (value: string | string[]) => {
+      if (!selectedTopic || !currentQuestion || isSubmitted) return;
+      const hasContent =
+        typeof value === 'string'
+          ? value.length > 0
+          : value.some((item) => item.length > 0);
+
+      setSessionDrafts((prev) => {
+        const nextDrafts = { ...prev };
+        if (hasContent) {
+          nextDrafts[currentQuestion.id] = Array.isArray(value) ? [...value] : value;
+        } else {
+          delete nextDrafts[currentQuestion.id];
+        }
+        persistSessionProgress(selectedTopic.topicId, currentQuestionIndex, nextDrafts);
+        return nextDrafts;
+      });
+    },
+    [selectedTopic, currentQuestion, currentQuestionIndex, isSubmitted, persistSessionProgress]
+  );
+
+  const goToQuestion = useCallback(
+    (nextIndex: number) => {
+      if (!selectedTopic || selectedTopic.questions.length === 0) return;
+      const clamped = Math.max(0, Math.min(nextIndex, selectedTopic.questions.length - 1));
+      setCurrentQuestionIndex(clamped);
+      setShowCompletionSummary(false);
+      setShowNavigatorModal(false);
+      applyQuestionDraft(selectedTopic.questions[clamped], sessionDrafts);
+      persistSessionProgress(selectedTopic.topicId, clamped, sessionDrafts);
+    },
+    [selectedTopic, sessionDrafts, applyQuestionDraft, persistSessionProgress]
+  );
+
+  const handleToggleCurrentBookmark = useCallback(() => {
+    if (!currentQuestion) return;
+    toggleBookmark(currentQuestion.id);
+    setBookmarkedIds(getBookmarkedIds());
+  }, [currentQuestion]);
+
+  const handleConfirmResetTopic = useCallback(async () => {
+    if (!selectedTopic) return;
+    setIsResettingTopic(true);
+    try {
+      if (!selectedTopic.topicId.startsWith('__')) {
+        await resetTopicProgress(selectedTopic.topicId);
+        setAttempts(await getAllAttempts());
+      }
+      setSessionDrafts({});
+      setCurrentQuestionIndex(0);
+      setShowCompletionSummary(false);
+      setShowNavigatorModal(false);
+      setMistakeSummaryText('');
+      setMistakeSummaryError('');
+      resetQuestionState();
+      setShowResetConfirmModal(false);
+    } finally {
+      setIsResettingTopic(false);
+    }
+  }, [selectedTopic, resetQuestionState]);
+
+  const handleStartTopicWrongReview = useCallback(() => {
+    if (!selectedTopic || practiceSummaryStats.wrongEntries.length === 0) return;
+
+    const wrongQuestions: GrammarQuestion[] = [];
+    const originMap: Record<string, string> = {};
+
+    for (const entry of practiceSummaryStats.wrongEntries) {
+      wrongQuestions.push(entry.question);
+      originMap[entry.question.id] =
+        questionOriginTopicMap[entry.question.id] ?? selectedTopic.topicId;
+    }
+
+    const baseTitle = selectedTopic.topicTitle.replace(/^Ôn câu sai\s*·\s*/, '');
+    const reviewPack: TopicPack = {
+      topicId: `__topic_wrong_review__:${selectedTopic.topicId}`,
+      topicTitle: `Ôn câu sai · ${baseTitle}`,
+      folderTitle: selectedTopic.folderTitle,
+      questions: wrongQuestions,
+      importedAt: Date.now(),
+    };
+
+    setQuestionOriginTopicMap(originMap);
+    setSelectedTopic(reviewPack);
+    setSessionDrafts({});
+    setCurrentQuestionIndex(0);
+    setShowCompletionSummary(false);
+    setShowNavigatorModal(false);
+    setMistakeSummaryText('');
+    setMistakeSummaryError('');
+    resetQuestionState();
+  }, [selectedTopic, practiceSummaryStats.wrongEntries, questionOriginTopicMap, resetQuestionState]);
+
+  const handleSummarizeTopicMistakes = useCallback(async () => {
+    if (!selectedTopic || practiceSummaryStats.wrongEntries.length === 0) return;
+
+    setMistakeSummaryLoading(true);
+    setMistakeSummaryError('');
+
+    try {
+      const wrongItems: WrongMistakeItem[] = practiceSummaryStats.wrongEntries.map(
+        ({ question, attempt }) => {
+          let userAnswerFormatted: string | string[] = attempt.userAnswer;
+          let correctAnswerFormatted: string | string[] = '';
+
+          if (question.type === 'mcq') {
+            const correctOpt = question.options?.find((o) => o.id === question.correctOptionId);
+            correctAnswerFormatted = correctOpt
+              ? `${correctOpt.id}. ${correctOpt.text}`
+              : (question.correctOptionId ?? '');
+            if (typeof attempt.userAnswer === 'string') {
+              const pickedOpt = question.options?.find((o) => o.id === attempt.userAnswer);
+              userAnswerFormatted = pickedOpt
+                ? `${pickedOpt.id}. ${pickedOpt.text}`
+                : attempt.userAnswer;
+            }
+          } else if (question.type === 'fill_blank') {
+            correctAnswerFormatted = [...(question.blanks ?? [])]
+              .sort((a, b) => a.index - b.index)
+              .map((b) => b.acceptedAnswers.join(' / '));
+          } else {
+            correctAnswerFormatted = question.acceptedAnswers ?? [];
+          }
+
+          return {
+            prompt: question.prompt,
+            userAnswer: userAnswerFormatted,
+            correctAnswer: correctAnswerFormatted,
+            explanation: question.explanation,
+          };
+        }
+      );
+
+      const summary = await summarizeMistakes({
+        topicTitle: selectedTopic.topicTitle,
+        wrongItems,
+      });
+      setMistakeSummaryText(summary);
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Không thể lấy nhận xét tổng kết từ AI.';
+      setMistakeSummaryError(message);
+    } finally {
+      setMistakeSummaryLoading(false);
+    }
+  }, [selectedTopic, practiceSummaryStats.wrongEntries]);
+
   const canSubmitCurrent = (() => {
     if (!currentQuestion || isSubmitted) return false;
     if (currentQuestion.type === 'mcq') {
@@ -346,6 +683,16 @@ export default function App() {
     setLastResult(result);
     setIsSubmitted(true);
 
+    // Clear submitted question's draft while keeping current lastIndex persisted
+    setSessionDrafts((prev) => {
+      const nextDrafts = { ...prev };
+      delete nextDrafts[currentQ.id];
+      persistSessionProgress(selectedTopic.topicId, currentQuestionIndex, nextDrafts);
+      return nextDrafts;
+    });
+    setMistakeSummaryText('');
+    setMistakeSummaryError('');
+
     const resolvedTopicId = questionOriginTopicMap[currentQ.id] ?? selectedTopic.topicId;
     const existingAtt = attempts.find((a) => a.questionId === currentQ.id);
     const newAttempt: QuestionAttempt = {
@@ -367,6 +714,7 @@ export default function App() {
     userAnswerRewrite,
     attempts,
     questionOriginTopicMap,
+    persistSessionProgress,
   ]);
 
   const handleAskAI = async (customExtraPrompt?: string) => {
@@ -412,16 +760,27 @@ export default function App() {
   const handleNextQuestion = useCallback(() => {
     if (!selectedTopic) return;
     if (currentQuestionIndex < selectedTopic.questions.length - 1) {
-      setCurrentQuestionIndex((prev) => prev + 1);
-      resetQuestionState();
+      goToQuestion(currentQuestionIndex + 1);
     } else {
-      setActiveTab('dashboard');
+      setShowCompletionSummary(true);
     }
-  }, [selectedTopic, currentQuestionIndex, resetQuestionState]);
+  }, [selectedTopic, currentQuestionIndex, goToQuestion]);
+
+  const isAnyModalOpen =
+    activeToolModal !== null ||
+    showTopicModal ||
+    showCreateFolderModal ||
+    showNavigatorModal ||
+    showResetConfirmModal ||
+    Boolean(renamingFolder) ||
+    Boolean(deletingFolder) ||
+    Boolean(movingTopic) ||
+    Boolean(renamingTopic) ||
+    Boolean(deletingTopic);
 
   // Keyboard shortcut: Enter to check answer or advance to next question
   useEffect(() => {
-    if (activeTab !== 'practice' || !selectedTopic) return;
+    if (activeTab !== 'practice' || !selectedTopic || isAnyModalOpen || showCompletionSummary) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Enter' || event.isComposing) return;
@@ -448,7 +807,16 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, selectedTopic, isSubmitted, canSubmitCurrent, handleCheckAnswer, handleNextQuestion]);
+  }, [
+    activeTab,
+    selectedTopic,
+    isAnyModalOpen,
+    showCompletionSummary,
+    isSubmitted,
+    canSubmitCurrent,
+    handleCheckAnswer,
+    handleNextQuestion,
+  ]);
 
   const wrongAttempts = attempts.filter((a) => a.status === 'wrong');
   const wrongQuestionsList = wrongAttempts
@@ -461,6 +829,33 @@ export default function App() {
       (item): item is { topic: TopicPack; question: NonNullable<typeof item.question>; attempt: QuestionAttempt } =>
         Boolean(item.topic && item.question)
     );
+
+  const bookmarkedQuestionsList = bookmarkedIds
+    .map((qId) => {
+      for (const topic of topics) {
+        const question = topic.questions.find((q) => q.id === qId);
+        if (question) {
+          const attempt = attempts.find(
+            (a) => a.questionId === qId && a.topicId === topic.topicId
+          );
+          return { topic, question, attempt };
+        }
+      }
+      return null;
+    })
+    .filter(
+      (item): item is { topic: TopicPack; question: GrammarQuestion; attempt: QuestionAttempt | undefined } =>
+        item !== null
+    );
+
+  const isRootHome = activeTab === 'dashboard' && !activeFolderMetric;
+
+  const currentModeLabel =
+    activeTab === 'review'
+      ? `Ôn câu sai${wrongQuestionsList.length > 0 ? ` (${wrongQuestionsList.length})` : ''}`
+      : activeTab === 'bookmarks'
+      ? `Câu đã lưu${bookmarkedQuestionsList.length > 0 ? ` (${bookmarkedQuestionsList.length})` : ''}`
+      : 'Chuyên đề';
 
   const renderInlineFillBlankPrompt = (question: GrammarQuestion) => {
     const sortedBlanks = [...(question.blanks ?? [])].sort((a, b) => a.index - b.index);
@@ -523,6 +918,7 @@ export default function App() {
                 const next = [...userAnswerFill];
                 next[slotPos] = e.target.value;
                 setUserAnswerFill(next);
+                updateDraftForCurrentQuestion(next);
               }}
               style={{ width: `${Math.max(11, val.length + 3)}ch` }}
               className={`font-english text-base font-medium min-h-[44px] max-w-[260px] px-3 bg-transparent focus:outline-none ${
@@ -585,6 +981,7 @@ export default function App() {
                       const next = [...userAnswerFill];
                       next[slotPos] = e.target.value;
                       setUserAnswerFill(next);
+                      updateDraftForCurrentQuestion(next);
                     }}
                     className="flex-1 min-h-[44px] px-3 font-english text-base bg-transparent focus:outline-none text-slate-900"
                   />
@@ -599,227 +996,272 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col font-sans">
-      {/* Top Bar: Clean 3-Zone Academic Header */}
-      <header className="bg-white border-b border-[#E2E8F0] sticky top-0 z-50">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedFolder(null);
-              setActiveTab('dashboard');
-              setMobileMenuOpen(false);
-            }}
-            className="text-base sm:text-lg font-bold tracking-tight text-slate-900 hover:text-[#1E40AF] transition-colors duration-150 whitespace-nowrap shrink-0 min-h-[44px] inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] rounded-md"
-          >
-            GrammarMaster MLH
-          </button>
-
-          {/* Zone 2: Clean Text Navigation Links */}
-          <nav className="hidden md:flex items-center gap-6" aria-label="Điều hướng chính">
+      {/* Top Bar: Compact 3-Zone Header (Brand · Mode Dropdown · Floating Tools ≡) */}
+      <header className="bg-white/95 backdrop-blur-sm border-b border-[#E2E8F0] sticky top-0 z-40">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 sm:h-16 grid grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-4">
+          {/* Left Zone: Compact App Name */}
+          <div className="flex items-center justify-start min-w-0">
             <button
               type="button"
               onClick={() => {
                 setSelectedFolder(null);
                 setActiveTab('dashboard');
+                setModeDropdownOpen(false);
+                setToolsMenuOpen(false);
               }}
-              className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
-                activeTab === 'dashboard' || activeTab === 'practice'
-                  ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-              }`}
+              className="text-sm sm:text-base font-bold tracking-tight text-slate-900 hover:text-[#1E40AF] transition-colors duration-150 whitespace-nowrap shrink-0 min-h-[44px] inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] rounded-md"
             >
-              Chuyên đề
+              GrammarMaster
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('review')}
-              className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
-                activeTab === 'review'
-                  ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-              }`}
-            >
-              Ôn câu sai
-              {wrongAttempts.length > 0 && (
-                <span className="ml-1.5 font-mono tabular-nums text-xs font-semibold text-[#B91C1C]">
-                  ({wrongAttempts.length})
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('backup')}
-              className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
-                activeTab === 'backup'
-                  ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-              }`}
-            >
-              Sao lưu
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('settings')}
-              className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
-                activeTab === 'settings'
-                  ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-              }`}
-            >
-              Cài đặt AI
-            </button>
-          </nav>
+          </div>
 
-          {/* Zone 3: Single Primary Action / Mobile Menu Toggle */}
-          <div className="flex items-center shrink-0">
+          {/* Center Zone: Compact Mode Selector Pill Dropdown */}
+          <div className="relative flex items-center justify-center" ref={modeDropdownRef}>
             <button
               type="button"
+              aria-haspopup="menu"
+              aria-expanded={modeDropdownOpen}
               onClick={() => {
-                if (wrongAttempts.length > 0) {
-                  setActiveTab('review');
-                } else if (topics[0]) {
-                  startTopicPractice(topics[0]);
-                }
+                setToolsMenuOpen(false);
+                setModeDropdownOpen((prev) => !prev);
               }}
-              className="hidden md:inline-flex items-center justify-center min-h-[44px] px-4 py-2 rounded-lg bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold whitespace-nowrap shrink-0 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2"
+              className={`min-h-[40px] px-3.5 sm:px-4 py-1.5 rounded-full border text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+                modeDropdownOpen
+                  ? 'border-[#1E40AF] bg-[#EFF6FF] text-[#1E40AF] shadow-xs'
+                  : 'border-[#E2E8F0] bg-[#F8FAFC] hover:bg-slate-100 hover:border-slate-300 text-slate-800'
+              }`}
             >
-              {wrongAttempts.length > 0 ? `Ôn ${wrongAttempts.length} câu sai` : 'Bắt đầu luyện'}
+              <span className="tabular-nums">{currentModeLabel}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-slate-500 transition-transform duration-150 shrink-0 ${
+                  modeDropdownOpen ? 'rotate-180 text-[#1E40AF]' : ''
+                }`}
+              />
             </button>
 
+            <div
+              role="menu"
+              aria-label="Chọn chế độ luyện tập"
+              className={`absolute top-full left-1/2 -translate-x-1/2 mt-2 w-56 rounded-xl bg-white border border-[#E2E8F0] shadow-xl p-1.5 z-50 origin-top transition-all duration-150 ${
+                modeDropdownOpen
+                  ? 'opacity-100 scale-100 translate-y-0 pointer-events-auto'
+                  : 'opacity-0 scale-95 -translate-y-1 pointer-events-none'
+              }`}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSelectedFolder(null);
+                  setActiveTab('dashboard');
+                  setModeDropdownOpen(false);
+                }}
+                className={`w-full min-h-[42px] px-3 py-2 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors duration-150 ${
+                  activeTab === 'dashboard' || activeTab === 'practice'
+                    ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
+                    : 'text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                  <span>Chuyên đề</span>
+                </span>
+                {(activeTab === 'dashboard' || activeTab === 'practice') && (
+                  <Check className="w-4 h-4 shrink-0 text-[#1E40AF]" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActiveTab('review');
+                  setModeDropdownOpen(false);
+                }}
+                className={`w-full min-h-[42px] px-3 py-2 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors duration-150 ${
+                  activeTab === 'review'
+                    ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
+                    : 'text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                  <RotateCcw className="w-4 h-4 shrink-0" />
+                  <span>Ôn câu sai</span>
+                </span>
+                <span
+                  className={`font-mono tabular-nums text-xs font-semibold ${
+                    wrongQuestionsList.length > 0 ? 'text-[#B91C1C]' : 'text-slate-400'
+                  }`}
+                >
+                  {wrongQuestionsList.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setActiveTab('bookmarks');
+                  setModeDropdownOpen(false);
+                }}
+                className={`w-full min-h-[42px] px-3 py-2 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors duration-150 ${
+                  activeTab === 'bookmarks'
+                    ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
+                    : 'text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                  <Bookmark className="w-4 h-4 shrink-0" />
+                  <span>Câu đã lưu</span>
+                </span>
+                <span
+                  className={`font-mono tabular-nums text-xs font-semibold ${
+                    bookmarkedQuestionsList.length > 0 ? 'text-[#1E40AF]' : 'text-slate-400'
+                  }`}
+                >
+                  {bookmarkedQuestionsList.length}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Right Zone: Floating Tools Menu Trigger (≡) */}
+          <div className="relative flex items-center justify-end">
             <button
               type="button"
-              aria-label={mobileMenuOpen ? 'Đóng menu' : 'Mở menu'}
-              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="md:hidden min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+              aria-label={toolsMenuOpen ? 'Đóng menu công cụ' : 'Mở menu công cụ'}
+              aria-haspopup="menu"
+              aria-expanded={toolsMenuOpen}
+              onClick={() => {
+                setModeDropdownOpen(false);
+                setToolsMenuOpen((prev) => !prev);
+              }}
+              className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+                toolsMenuOpen
+                  ? 'bg-[#EFF6FF] text-[#1E40AF]'
+                  : 'text-slate-700 hover:bg-slate-100'
+              }`}
             >
-              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              {toolsMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
           </div>
         </div>
-
-        {/* Mobile Drawer */}
-        {mobileMenuOpen && (
-          <div className="md:hidden bg-white border-t border-[#E2E8F0] px-4 py-3 space-y-1">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedFolder(null);
-                setActiveTab('dashboard');
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-all duration-150 active:scale-[0.98] ${
-                activeTab === 'dashboard' || activeTab === 'practice'
-                  ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
-                  : 'text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              <BookOpen className="w-4 h-4 shrink-0" />
-              <span>Chuyên đề</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('review');
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-lg text-sm font-medium flex items-center justify-between transition-all duration-150 active:scale-[0.98] ${
-                activeTab === 'review'
-                  ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
-                  : 'text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <RotateCcw className="w-4 h-4 shrink-0" />
-                <span>Ôn tập câu sai</span>
-              </span>
-              <span className="font-mono tabular-nums text-xs font-semibold text-[#B91C1C]">
-                {wrongAttempts.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('backup');
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-all duration-150 active:scale-[0.98] ${
-                activeTab === 'backup'
-                  ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
-                  : 'text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              <Download className="w-4 h-4 shrink-0" />
-              <span>Sao lưu / Phục hồi</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('settings');
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-all duration-150 active:scale-[0.98] ${
-                activeTab === 'settings'
-                  ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
-                  : 'text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              <Settings className="w-4 h-4 shrink-0" />
-              <span>Cài đặt AI</span>
-            </button>
-          </div>
-        )}
       </header>
 
+      {/* Floating Tools Menu with Subtle Blurred Backdrop */}
+      {toolsMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/25 backdrop-blur-[2px] animate-backdrop-in"
+          onClick={() => setToolsMenuOpen(false)}
+        >
+          <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-16 sm:pt-[70px] flex justify-end">
+            <div
+              role="menu"
+              aria-label="Công cụ ứng dụng"
+              onClick={(e) => e.stopPropagation()}
+              className="w-72 rounded-2xl bg-white border border-[#E2E8F0] shadow-2xl p-2 space-y-1 animate-modal-in"
+            >
+              <div className="px-3 py-1.5 text-xs font-semibold text-slate-400">
+                Công cụ &amp; Thiết lập
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSettingsSavedMessage('');
+                  setToolsMenuOpen(false);
+                  setActiveToolModal('settings');
+                }}
+                className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-slate-800 hover:bg-[#EFF6FF] hover:text-[#1E40AF] flex items-center gap-3 transition-colors duration-150"
+              >
+                <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 inline-flex items-center justify-center shrink-0">
+                  <Settings className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="font-semibold text-sm leading-tight">Cài đặt AI</p>
+                  <p className="text-xs text-slate-500 mt-0.5 truncate">API Key &amp; Model</p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setBackupMessage('');
+                  setBackupTopicMessage('');
+                  setToolsMenuOpen(false);
+                  setActiveToolModal('backup');
+                }}
+                className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-slate-800 hover:bg-[#EFF6FF] hover:text-[#1E40AF] flex items-center gap-3 transition-colors duration-150"
+              >
+                <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 inline-flex items-center justify-center shrink-0">
+                  <Download className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="font-semibold text-sm leading-tight">Sao lưu &amp; Phục hồi</p>
+                  <p className="text-xs text-slate-500 mt-0.5 truncate">Xuất / Nhập JSON &amp; Nạp bộ đề</p>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8">
+      <main
+        className={`flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 ${
+          isRootHome ? 'py-6 sm:py-8' : 'py-4 sm:py-6'
+        }`}
+      >
         {activeTab === 'dashboard' && (
           <div className="space-y-5">
-            {/* Compact Top Intro + Overview Strip */}
-            <div className="space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 text-balance">
-                  Luyện Ngữ Pháp Tiếng Anh — Mai Lan Hương
-                </h1>
-                {persistStatus === true && (
-                  <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#047857] shrink-0">
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>Đã bật lưu trữ bền vững offline</span>
+            {/* Compact Top Intro + Overview Strip: ONLY visible on root Home (Folder List) */}
+            {!activeFolderMetric && (
+              <div className="space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 text-balance">
+                    Luyện Ngữ Pháp Tiếng Anh — Mai Lan Hương
+                  </h1>
+                  {persistStatus === true && (
+                    <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#047857] shrink-0">
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>Đã bật lưu trữ bền vững offline</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Compact 2-Column Overview Bar */}
+                <div className="bg-white border border-[#E2E8F0] rounded-xl px-4 py-3 grid grid-cols-2 lg:grid-cols-4 gap-x-5 gap-y-2">
+                  <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-slate-100 pb-1.5 lg:pb-0 lg:border-r lg:pr-5">
+                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Tổng câu</span>
+                    <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-slate-900">
+                      {totalQuestionsAll}
+                    </span>
                   </div>
-                )}
-              </div>
 
-              {/* Compact 2-Column Overview Bar */}
-              <div className="bg-white border border-[#E2E8F0] rounded-xl px-4 py-3 grid grid-cols-2 lg:grid-cols-4 gap-x-5 gap-y-2">
-                <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-slate-100 pb-1.5 lg:pb-0 lg:border-r lg:pr-5">
-                  <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Tổng câu</span>
-                  <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-slate-900">
-                    {totalQuestionsAll}
-                  </span>
-                </div>
+                  <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-slate-100 pb-1.5 lg:pb-0 lg:border-r lg:pr-5">
+                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Đã đúng</span>
+                    <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#047857]">
+                      {totalCorrectAll}
+                    </span>
+                  </div>
 
-                <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-slate-100 pb-1.5 lg:pb-0 lg:border-r lg:pr-5">
-                  <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Đã đúng</span>
-                  <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#047857]">
-                    {totalCorrectAll}
-                  </span>
-                </div>
+                  <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0 lg:border-r lg:pr-5">
+                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Cần ôn</span>
+                    <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#B91C1C]">
+                      {totalWrongAll}
+                    </span>
+                  </div>
 
-                <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0 lg:border-r lg:pr-5">
-                  <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Cần ôn</span>
-                  <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#B91C1C]">
-                    {totalWrongAll}
-                  </span>
-                </div>
-
-                <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0">
-                  <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Tiến độ</span>
-                  <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#1E40AF]">
-                    {totalQuestionsAll > 0 ? Math.round((totalAnsweredAll / totalQuestionsAll) * 100) : 0}%
-                  </span>
+                  <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0">
+                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Tiến độ</span>
+                    <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#1E40AF]">
+                      {totalQuestionsAll > 0 ? Math.round((totalAnsweredAll / totalQuestionsAll) * 100) : 0}%
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
 
             {/* Folder & Topic List Section */}
             {!activeFolderMetric ? (
@@ -1304,80 +1746,181 @@ export default function App() {
         {activeTab === 'practice' && selectedTopic && currentQuestion && (
           <div className="max-w-3xl mx-auto space-y-6">
             {/* Practice Header Strip */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#E2E8F0]">
-              <div className="space-y-1">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('dashboard')}
-                  className="min-h-[44px] -ml-2 px-2 inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#1E40AF] transition-colors duration-150 active:scale-[0.98] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                  <span>Danh sách chuyên đề</span>
-                </button>
-                <h2 className="text-lg sm:text-xl font-bold text-slate-900 leading-snug">
-                  {selectedTopic.topicTitle}
-                </h2>
+            <div className="flex flex-col gap-3 pb-4 border-b border-[#E2E8F0]">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowCompletionSummary(false);
+                      setActiveTab('dashboard');
+                    }}
+                    className="min-h-[44px] -ml-2 px-2 inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#1E40AF] transition-colors duration-150 active:scale-[0.98] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <span>Danh sách chuyên đề</span>
+                  </button>
+                  <h2 className="text-lg sm:text-xl font-bold text-slate-900 leading-snug">
+                    {selectedTopic.topicTitle}
+                  </h2>
+                </div>
+
+                {/* Compact Reset & Summary Controls */}
+                <div className="flex items-center gap-2 shrink-0 pt-1">
+                  {isAllQuestionsAnswered && !showCompletionSummary && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCompletionSummary(true)}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1E40AF] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                    >
+                      <ClipboardCheck className="w-4 h-4 shrink-0" />
+                      <span>Xem tổng kết</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label="Làm lại bài này từ câu 1"
+                    onClick={() => setShowResetConfirmModal(true)}
+                    className="min-h-[40px] min-w-[40px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#FEF2F2] hover:border-[#FECACA] hover:text-[#B91C1C] text-slate-700 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                  >
+                    <RotateCcw className="w-4 h-4 shrink-0" />
+                    <span>Làm lại</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="flex items-center gap-2 self-start sm:self-end">
-                <button
-                  type="button"
-                  aria-label="Câu trước"
-                  disabled={currentQuestionIndex === 0}
-                  onClick={() => {
-                    if (currentQuestionIndex > 0) {
-                      setCurrentQuestionIndex((prev) => prev - 1);
-                      resetQuestionState();
-                    }
-                  }}
-                  className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-                <span className="font-mono tabular-nums text-sm font-semibold text-[#1E40AF] px-1">
-                  Câu {String(currentQuestionIndex + 1).padStart(2, '0')} / {String(selectedTopic.questions.length).padStart(2, '0')}
+              {/* Question Navigation Bar with Clickable Question Navigator Grid Trigger */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-mono tabular-nums text-slate-500">
+                  Đã làm {practiceSummaryStats.answeredCount}/{selectedTopic.questions.length} câu
                 </span>
-                <button
-                  type="button"
-                  aria-label="Câu tiếp theo"
-                  disabled={currentQuestionIndex === selectedTopic.questions.length - 1}
-                  onClick={() => {
-                    if (currentQuestionIndex < selectedTopic.questions.length - 1) {
-                      setCurrentQuestionIndex((prev) => prev + 1);
-                      resetQuestionState();
-                    }
-                  }}
-                  className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-                >
-                  <ArrowRight className="w-4 h-4" />
-                </button>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label="Câu trước"
+                    disabled={currentQuestionIndex === 0 && !showCompletionSummary}
+                    onClick={() => {
+                      if (showCompletionSummary) {
+                        setShowCompletionSummary(false);
+                      } else if (currentQuestionIndex > 0) {
+                        goToQuestion(currentQuestionIndex - 1);
+                      }
+                    }}
+                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    aria-expanded={showNavigatorModal}
+                    aria-label="Mở danh sách chọn nhanh câu hỏi"
+                    onClick={() => setShowNavigatorModal(true)}
+                    className="min-h-[44px] px-3 sm:px-3.5 py-2 rounded-lg border border-[#E2E8F0] bg-white hover:border-[#1E40AF] hover:bg-[#EFF6FF] text-[#1E40AF] font-mono tabular-nums text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                  >
+                    <LayoutGrid className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      Câu {currentQuestionIndex + 1} / {selectedTopic.questions.length}
+                    </span>
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-label="Câu tiếp theo"
+                    disabled={currentQuestionIndex === selectedTopic.questions.length - 1 || showCompletionSummary}
+                    onClick={() => {
+                      if (currentQuestionIndex < selectedTopic.questions.length - 1) {
+                        goToQuestion(currentQuestionIndex + 1);
+                      }
+                    }}
+                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                  >
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             </div>
 
-            {/* Thin Question Progress Bar */}
-            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-[#1E40AF] transition-all duration-200"
-                style={{
-                  width: `${((currentQuestionIndex + 1) / selectedTopic.questions.length) * 100}%`,
+            {showCompletionSummary ? (
+              <PracticeCompletionSummary
+                topicTitle={selectedTopic.topicTitle}
+                totalQuestions={practiceSummaryStats.totalQuestions}
+                answeredCount={practiceSummaryStats.answeredCount}
+                correctCount={practiceSummaryStats.correctCount}
+                wrongCount={practiceSummaryStats.wrongCount}
+                accuracyPercent={practiceSummaryStats.accuracyPercent}
+                aiSummaryLoading={mistakeSummaryLoading}
+                aiSummaryText={mistakeSummaryText}
+                aiSummaryError={mistakeSummaryError}
+                onRequestAiSummary={() => void handleSummarizeTopicMistakes()}
+                onReviewWrongQuestions={handleStartTopicWrongReview}
+                onRequestReset={() => setShowResetConfirmModal(true)}
+                onBackToQuestions={() => setShowCompletionSummary(false)}
+                onBackToDashboard={() => {
+                  setShowCompletionSummary(false);
+                  setActiveTab('dashboard');
                 }}
               />
-            </div>
+            ) : (
+              <>
+                {/* Thin Question Progress Bar */}
+                <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#1E40AF] transition-all duration-200"
+                    style={{
+                      width: `${((currentQuestionIndex + 1) / selectedTopic.questions.length) * 100}%`,
+                    }}
+                  />
+                </div>
 
-            {/* Main Exercise Paper Card */}
-            <article className="bg-white border border-[#E2E8F0] rounded-xl p-6 sm:p-8 space-y-6">
-              {/* Quiet Unboxed Metadata Line */}
-              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                <span className="font-medium text-slate-700">{currentQuestion.section}</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {currentQuestion.type === 'mcq'
-                    ? 'Trắc nghiệm'
-                    : currentQuestion.type === 'fill_blank'
-                    ? 'Điền khuyết nhiều ô trống'
-                    : 'Viết lại câu'}
-                </span>
-              </div>
+                {/* Main Exercise Paper Card */}
+                <article className="bg-white border border-[#E2E8F0] rounded-xl p-6 sm:p-8 space-y-6">
+                  {/* Top Card Row: Quiet Unboxed Metadata + Bookmark Star Toggle */}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 pt-2">
+                      <span className="font-medium text-slate-700">{currentQuestion.section}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {currentQuestion.type === 'mcq'
+                          ? 'Trắc nghiệm'
+                          : currentQuestion.type === 'fill_blank'
+                          ? 'Điền khuyết nhiều ô trống'
+                          : 'Viết lại câu'}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      aria-label={
+                        bookmarkedSet.has(currentQuestion.id)
+                          ? 'Bỏ lưu câu hỏi này'
+                          : 'Lưu câu hỏi này để xem lại'
+                      }
+                      aria-pressed={bookmarkedSet.has(currentQuestion.id)}
+                      title={
+                        bookmarkedSet.has(currentQuestion.id)
+                          ? 'Bỏ lưu câu hỏi này'
+                          : 'Lưu câu hỏi này'
+                      }
+                      onClick={handleToggleCurrentBookmark}
+                      className={`min-w-[44px] min-h-[44px] w-11 h-11 -mt-1 -mr-1 inline-flex items-center justify-center rounded-xl border transition-all duration-150 active:scale-95 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+                        bookmarkedSet.has(currentQuestion.id)
+                          ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#D97706]'
+                          : 'bg-white border-[#E2E8F0] text-slate-400 hover:text-[#D97706] hover:border-[#FDE68A] hover:bg-[#FFFBEB]/60'
+                      }`}
+                    >
+                      <Star
+                        className={`w-5 h-5 transition-transform duration-150 ${
+                          bookmarkedSet.has(currentQuestion.id)
+                            ? 'fill-[#F59E0B] text-[#D97706]'
+                            : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
 
               {/* Exercise Body by Type */}
               <div>
@@ -1415,7 +1958,10 @@ export default function App() {
                             role="radio"
                             aria-checked={isSelected}
                             disabled={isSubmitted}
-                            onClick={() => setUserAnswerMCQ(opt.id)}
+                            onClick={() => {
+                              setUserAnswerMCQ(opt.id);
+                              updateDraftForCurrentQuestion(opt.id);
+                            }}
                             className={`w-full min-h-[52px] text-left px-4 py-3.5 rounded-xl border transition-all duration-150 ${
                               !isSubmitted ? 'active:scale-[0.98] cursor-pointer' : 'cursor-default'
                             } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 flex items-center justify-between gap-4 ${stateClasses}`}
@@ -1471,7 +2017,11 @@ export default function App() {
                         disabled={isSubmitted}
                         placeholder="Nhập câu viết lại hoàn chỉnh (nhấn Enter để chấm bài, Shift+Enter để xuống dòng)..."
                         value={userAnswerRewrite}
-                        onChange={(e) => setUserAnswerRewrite(e.target.value)}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setUserAnswerRewrite(nextVal);
+                          updateDraftForCurrentQuestion(nextVal);
+                        }}
                         className={`w-full min-h-[112px] rounded-xl border p-4 font-english text-base leading-relaxed transition-colors duration-150 focus:outline-none focus:ring-2 ${
                           isSubmitted
                             ? lastResult?.isCorrect
@@ -1678,28 +2228,36 @@ export default function App() {
                           {aiChatHistory.map((msg, idx) => (
                             <div
                               key={idx}
-                              className={`rounded-xl p-4 text-sm leading-relaxed whitespace-pre-wrap ${
+                              className={`rounded-xl p-4 text-sm leading-relaxed ${
                                 msg.role === 'user'
-                                  ? 'bg-[#EFF6FF] border border-[#BFDBFE] text-[#1E3A8A] ml-6'
+                                  ? 'bg-[#EFF6FF] border border-[#BFDBFE] text-[#1E3A8A] ml-6 whitespace-pre-wrap'
                                   : 'bg-[#F8FAFC] border border-[#E2E8F0] text-slate-800'
                               }`}
                             >
-                              <p className="text-xs font-semibold mb-1 text-slate-500">
+                              <p className="text-xs font-semibold mb-1.5 text-slate-500">
                                 {msg.role === 'user' ? 'Câu hỏi của bạn' : 'Phân tích từ gia sư AI'}
                               </p>
-                              <div>{msg.content}</div>
+                              {msg.role === 'user' ? (
+                                <div>{msg.content}</div>
+                              ) : (
+                                <FormattedAiText content={msg.content} />
+                              )}
                             </div>
                           ))}
 
                           {!aiLoading && aiChatHistory.length === 0 && aiResponse && (
                             <div
-                              className={`rounded-xl p-4 text-sm leading-relaxed whitespace-pre-wrap border ${
+                              className={`rounded-xl p-4 text-sm leading-relaxed border ${
                                 aiResponse.startsWith('Lỗi:')
-                                  ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+                                  ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B] whitespace-pre-wrap'
                                   : 'bg-[#F8FAFC] border-[#E2E8F0] text-slate-800'
                               }`}
                             >
-                              {aiResponse}
+                              {aiResponse.startsWith('Lỗi:') ? (
+                                aiResponse
+                              ) : (
+                                <FormattedAiText content={aiResponse} />
+                              )}
                             </div>
                           )}
 
@@ -1772,8 +2330,7 @@ export default function App() {
                   disabled={currentQuestionIndex === 0}
                   onClick={() => {
                     if (currentQuestionIndex > 0) {
-                      setCurrentQuestionIndex((prev) => prev - 1);
-                      resetQuestionState();
+                      goToQuestion(currentQuestionIndex - 1);
                     }
                   }}
                   className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-sm font-semibold transition-all inline-flex items-center gap-1.5 shrink-0"
@@ -1782,7 +2339,7 @@ export default function App() {
                   <span className="hidden sm:inline">Câu trước</span>
                 </button>
 
-                <div className="text-xs text-slate-500 font-mono hidden md:block truncate">
+                <div className="text-xs text-slate-500 font-mono tabular-nums hidden md:block truncate">
                   {selectedTopic.topicTitle} · Câu {currentQuestionIndex + 1}/{selectedTopic.questions.length}
                 </div>
 
@@ -1805,13 +2362,15 @@ export default function App() {
                     <span>
                       {currentQuestionIndex < selectedTopic.questions.length - 1
                         ? 'Câu tiếp theo'
-                        : 'Hoàn thành chuyên đề'}
+                        : 'Xem tổng kết'}
                     </span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 )}
               </div>
             </div>
+              </>
+            )}
           </div>
         )}
 
@@ -1883,189 +2442,133 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'backup' && (
-          <div className="max-w-2xl mx-auto space-y-8">
+        {activeTab === 'bookmarks' && (
+          <div className="space-y-6 max-w-4xl mx-auto">
             <div className="border-b border-[#E2E8F0] pb-5">
-              <h1 className="text-2xl font-bold text-slate-900">Sao lưu & Phục hồi dữ liệu</h1>
+              <h1 className="text-2xl font-bold text-slate-900">Câu hỏi đã lưu</h1>
               <p className="text-sm text-slate-600 mt-1">
-                Xuất toàn bộ chuyên đề và lịch sử điểm yếu sang tệp JSON, khôi phục từ bản sao lưu hoặc nạp chuyên đề mới.
+                Danh sách các câu ngữ pháp bạn đã đánh dấu để xem lại nhanh bất cứ lúc nào.
               </p>
             </div>
 
-            {/* Thẻ riêng: Nạp chuyên đề mới (TopicPack) */}
-            <div className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-5">
-              <div className="space-y-1">
-                <h2 className="text-base font-bold text-slate-900">Nạp chuyên đề mới (TopicPack)</h2>
-                <p className="text-sm text-slate-600">
-                  Thêm một chuyên đề mới (cấu trúc <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">{'{ topicId, topicTitle, questions: [...] }'}</code>) vào IndexedDB mà không ghi đè dữ liệu cũ.
-                </p>
-              </div>
-
-              <input
-                type="file"
-                accept=".json"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  try {
-                    const text = await file.text();
-                    await importTopicPack(text);
-                    setBackupTopicMessage('Nạp chuyên đề thành công!');
-                    await loadData();
-                  } catch (err: unknown) {
-                    const message = err instanceof Error ? err.message : 'Tệp không hợp lệ.';
-                    setBackupTopicMessage(`Nạp thất bại: ${message}`);
-                  }
-                }}
-                className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
-              />
-
-              <textarea
-                rows={4}
-                placeholder="Hoặc dán nội dung JSON của TopicPack vào đây..."
-                value={backupTopicJsonInput}
-                onChange={(e) => setBackupTopicJsonInput(e.target.value)}
-                className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
-              />
-
-              <button
-                type="button"
-                onClick={async () => {
-                  if (!backupTopicJsonInput.trim()) return;
-                  try {
-                    await importTopicPack(backupTopicJsonInput);
-                    setBackupTopicMessage('Nạp chuyên đề thành công!');
-                    setBackupTopicJsonInput('');
-                    await loadData();
-                  } catch (err: unknown) {
-                    const message = err instanceof Error ? err.message : 'Định dạng JSON không hợp lệ.';
-                    setBackupTopicMessage(`Nạp thất bại: ${message}`);
-                  }
-                }}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
-              >
-                <Upload className="w-4 h-4" />
-                <span>Nạp chuyên đề</span>
-              </button>
-
-              {backupTopicMessage && (
-                <p
-                  className={`text-sm font-medium ${
-                    backupTopicMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
-                  }`}
-                >
-                  {backupTopicMessage}
-                </p>
-              )}
-            </div>
-
-            <div className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-6">
-              <div className="space-y-3">
-                <h2 className="text-base font-bold text-slate-900">1. Xuất tệp sao lưu (.json)</h2>
-                <p className="text-sm text-slate-600">
-                  Bao gồm toàn bộ bộ đề đã nạp và lịch sử đúng/sai từng câu trong IndexedDB.
-                </p>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const payload = await exportFullBackup();
-                    const json = JSON.stringify(payload, null, 2);
-                    const blob = new Blob([json], { type: 'application/json' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `grammarmaster-backup-${new Date().toISOString().slice(0, 10)}.json`;
-                    a.click();
-                    URL.revokeObjectURL(url);
-                  }}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Tải xuống tệp Backup (.json)</span>
-                </button>
-              </div>
-
-              <hr className="border-[#E2E8F0]" />
-
-              <div className="space-y-4">
-                <div>
-                  <h2 className="text-base font-bold text-slate-900">2. Khôi phục từ bản sao lưu</h2>
-                  <p className="text-sm text-slate-600 mt-0.5">
-                    Chọn tệp JSON đã tải trước đó hoặc dán trực tiếp nội dung JSON vào ô bên dưới.
+            {bookmarkedQuestionsList.length === 0 ? (
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-10 text-center space-y-4">
+                <div className="w-12 h-12 rounded-full bg-[#EFF6FF] text-[#1E40AF] inline-flex items-center justify-center mx-auto">
+                  <Bookmark className="w-6 h-6" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-lg font-bold text-slate-900">Chưa có câu hỏi nào được lưu</h2>
+                  <p className="text-sm text-slate-600">
+                    Đánh dấu những câu khó hoặc cấu trúc hay nhầm trong lúc làm bài để ôn tập tập trung tại đây.
                   </p>
                 </div>
-
-                <input
-                  type="file"
-                  accept=".json"
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    try {
-                      const text = await file.text();
-                      await importFullBackup(text);
-                      setBackupMessage('Khôi phục dữ liệu thành công!');
-                      await loadData();
-                    } catch (err: unknown) {
-                      const message = err instanceof Error ? err.message : 'Định dạng tệp không hợp lệ.';
-                      setBackupMessage(`Khôi phục thất bại: ${message}`);
-                    }
-                  }}
-                  className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
-                />
-
-                <textarea
-                  rows={4}
-                  placeholder="Hoặc dán nội dung JSON sao lưu vào đây..."
-                  value={backupJsonInput}
-                  onChange={(e) => setBackupJsonInput(e.target.value)}
-                  className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
-                />
-
                 <button
                   type="button"
-                  onClick={async () => {
-                    if (!backupJsonInput.trim()) return;
-                    try {
-                      await importFullBackup(backupJsonInput);
-                      setBackupMessage('Khôi phục dữ liệu thành công!');
-                      setBackupJsonInput('');
-                      await loadData();
-                    } catch (err: unknown) {
-                      const message = err instanceof Error ? err.message : 'Định dạng JSON không hợp lệ.';
-                      setBackupMessage(`Khôi phục thất bại: ${message}`);
-                    }
+                  onClick={() => {
+                    setSelectedFolder(null);
+                    setActiveTab('dashboard');
                   }}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
                 >
-                  <Upload className="w-4 h-4" />
-                  <span>Khôi phục từ JSON</span>
+                  Quay về danh sách chuyên đề
                 </button>
-
-                {backupMessage && (
-                  <p
-                    className={`text-sm font-medium ${
-                      backupMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
-                    }`}
-                  >
-                    {backupMessage}
-                  </p>
-                )}
               </div>
-            </div>
+            ) : (
+              <div className="space-y-3">
+                {bookmarkedQuestionsList.map((item) => (
+                  <div
+                    key={item.question.id}
+                    className="bg-white border border-[#E2E8F0] rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        <span className="font-semibold text-slate-700">{item.topic.topicTitle}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{item.question.section}</span>
+                        {item.attempt && item.attempt.status !== 'unanswered' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={`font-semibold ${
+                                item.attempt.status === 'correct'
+                                  ? 'text-[#047857]'
+                                  : 'text-[#B91C1C]'
+                              }`}
+                            >
+                              {item.attempt.status === 'correct' ? 'Đã làm đúng' : 'Đang cần ôn'}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <h3 className="font-english text-base font-medium text-slate-900 leading-relaxed">
+                        {item.question.prompt}
+                      </h3>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          toggleBookmark(item.question.id);
+                          setBookmarkedIds(getBookmarkedIds());
+                        }}
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#E2E8F0] bg-white hover:bg-slate-50 text-slate-600 text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors"
+                      >
+                        Bỏ lưu
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const qIdx = item.topic.questions.findIndex((q) => q.id === item.question.id);
+                          startTopicPractice(item.topic, qIdx !== -1 ? qIdx : 0);
+                        }}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1E40AF] text-sm font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.98] inline-flex items-center justify-center gap-1.5"
+                      >
+                        <span>Mở câu này</span>
+                        <ArrowRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
+      </main>
 
-        {activeTab === 'settings' && (
-          <div className="max-w-xl mx-auto space-y-6">
-            <div className="border-b border-[#E2E8F0] pb-5">
-              <h1 className="text-2xl font-bold text-slate-900">Cài đặt Gemini API & Model</h1>
-              <p className="text-sm text-slate-600 mt-1">
-                Nhập API Key cá nhân để dùng tính năng Đánh giá lỗi sai bằng AI (3.1/3.5), kể cả khi chạy tĩnh trên GitHub Pages.
-              </p>
+      {/* Floating Modal: Cài đặt AI (API Key & Model) */}
+      {activeToolModal === 'settings' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-settings-title"
+          onClick={() => setActiveToolModal(null)}
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white border border-[#E2E8F0] rounded-2xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl animate-modal-in"
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8F0] shrink-0">
+              <div>
+                <h2 id="modal-settings-title" className="text-lg font-bold text-slate-900">
+                  Cài đặt AI (API Key &amp; Model)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Dùng cho tính năng Đánh giá lỗi sai bằng AI (3.1/3.5), kể cả khi chạy tĩnh.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Đóng cài đặt AI"
+                onClick={() => setActiveToolModal(null)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
             </div>
 
-            <div className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-5">
+            <div className="overflow-y-auto p-6 space-y-5">
               <div className="space-y-1.5">
                 <label htmlFor="gemini-api-key" className="block text-sm font-semibold text-slate-800">
                   Gemini API Key cá nhân
@@ -2129,8 +2632,209 @@ export default function App() {
               )}
             </div>
           </div>
-        )}
-      </main>
+        </div>
+      )}
+
+      {/* Floating Modal: Sao lưu & Phục hồi */}
+      {activeToolModal === 'backup' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-backup-title"
+          onClick={() => setActiveToolModal(null)}
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white border border-[#E2E8F0] rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl animate-modal-in"
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8F0] shrink-0">
+              <div>
+                <h2 id="modal-backup-title" className="text-lg font-bold text-slate-900">
+                  Sao lưu &amp; Phục hồi dữ liệu
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Xuất/khôi phục toàn bộ chuyên đề, lịch sử điểm, câu đã lưu và tiến trình làm bài.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Đóng sao lưu và phục hồi"
+                onClick={() => setActiveToolModal(null)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto p-6 space-y-6">
+              {/* Khối 1: Xuất tệp sao lưu */}
+              <div className="space-y-3">
+                <h3 className="text-base font-bold text-slate-900">1. Xuất tệp sao lưu (.json)</h3>
+                <p className="text-sm text-slate-600">
+                  Bao gồm toàn bộ bộ đề đã nạp, lịch sử đúng/sai từng câu, câu đã lưu và tiến trình đang làm dở.
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const payload = await exportFullBackup();
+                    const json = JSON.stringify(payload, null, 2);
+                    const blob = new Blob([json], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `grammarmaster-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Tải xuống tệp Backup (.json)</span>
+                </button>
+              </div>
+
+              <hr className="border-[#E2E8F0]" />
+
+              {/* Khối 2: Khôi phục từ bản sao lưu */}
+              <div className="space-y-3.5">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">2. Khôi phục từ bản sao lưu</h3>
+                  <p className="text-sm text-slate-600 mt-0.5">
+                    Chọn tệp JSON đã tải trước đó hoặc dán trực tiếp nội dung JSON vào ô bên dưới.
+                  </p>
+                </div>
+
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    try {
+                      const text = await file.text();
+                      await importFullBackup(text);
+                      setBackupMessage('Khôi phục dữ liệu thành công!');
+                      await loadData();
+                    } catch (err: unknown) {
+                      const message = err instanceof Error ? err.message : 'Định dạng tệp không hợp lệ.';
+                      setBackupMessage(`Khôi phục thất bại: ${message}`);
+                    }
+                  }}
+                  className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
+                />
+
+                <textarea
+                  rows={3}
+                  placeholder="Hoặc dán nội dung JSON sao lưu vào đây..."
+                  value={backupJsonInput}
+                  onChange={(e) => setBackupJsonInput(e.target.value)}
+                  className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                />
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!backupJsonInput.trim()) return;
+                    try {
+                      await importFullBackup(backupJsonInput);
+                      setBackupMessage('Khôi phục dữ liệu thành công!');
+                      setBackupJsonInput('');
+                      await loadData();
+                    } catch (err: unknown) {
+                      const message = err instanceof Error ? err.message : 'Định dạng JSON không hợp lệ.';
+                      setBackupMessage(`Khôi phục thất bại: ${message}`);
+                    }
+                  }}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Khôi phục từ JSON</span>
+                </button>
+
+                {backupMessage && (
+                  <p
+                    className={`text-sm font-medium ${
+                      backupMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
+                    }`}
+                  >
+                    {backupMessage}
+                  </p>
+                )}
+              </div>
+
+              <hr className="border-[#E2E8F0]" />
+
+              {/* Khối 3: Nạp thêm chuyên đề mới (TopicPack) */}
+              <div className="space-y-3.5">
+                <div className="space-y-1">
+                  <h3 className="text-base font-bold text-slate-900">3. Nạp thêm chuyên đề mới (TopicPack)</h3>
+                  <p className="text-sm text-slate-600">
+                    Thêm một chuyên đề mới (<code className="font-mono bg-slate-100 px-1 py-0.5 rounded">{'{ topicId, topicTitle, questions: [...] }'}</code>) vào IndexedDB mà không ghi đè dữ liệu cũ.
+                  </p>
+                </div>
+
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    try {
+                      const text = await file.text();
+                      await importTopicPack(text);
+                      setBackupTopicMessage('Nạp chuyên đề thành công!');
+                      await loadData();
+                    } catch (err: unknown) {
+                      const message = err instanceof Error ? err.message : 'Tệp không hợp lệ.';
+                      setBackupTopicMessage(`Nạp thất bại: ${message}`);
+                    }
+                  }}
+                  className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
+                />
+
+                <textarea
+                  rows={3}
+                  placeholder="Hoặc dán nội dung JSON của TopicPack vào đây..."
+                  value={backupTopicJsonInput}
+                  onChange={(e) => setBackupTopicJsonInput(e.target.value)}
+                  className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                />
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!backupTopicJsonInput.trim()) return;
+                    try {
+                      await importTopicPack(backupTopicJsonInput);
+                      setBackupTopicMessage('Nạp chuyên đề thành công!');
+                      setBackupTopicJsonInput('');
+                      await loadData();
+                    } catch (err: unknown) {
+                      const message = err instanceof Error ? err.message : 'Định dạng JSON không hợp lệ.';
+                      setBackupTopicMessage(`Nạp thất bại: ${message}`);
+                    }
+                  }}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Nạp chuyên đề</span>
+                </button>
+
+                {backupTopicMessage && (
+                  <p
+                    className={`text-sm font-medium ${
+                      backupTopicMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
+                    }`}
+                  >
+                    {backupTopicMessage}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal Nạp chuyên đề mới */}
       {showTopicModal && (
@@ -2672,6 +3376,29 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Modal Danh sách câu hỏi (Question Navigator) */}
+      {showNavigatorModal && selectedTopic && (
+        <QuestionNavigatorModal
+          topicTitle={selectedTopic.topicTitle}
+          questions={selectedTopic.questions}
+          currentIndex={currentQuestionIndex}
+          getQuestionStatus={getPracticeQuestionStatus}
+          bookmarkedSet={bookmarkedSet}
+          onSelectQuestion={(idx) => goToQuestion(idx)}
+          onClose={() => setShowNavigatorModal(false)}
+        />
+      )}
+
+      {/* Modal Xác nhận Làm lại bài tập */}
+      {showResetConfirmModal && selectedTopic && (
+        <ResetTopicModal
+          topicTitle={selectedTopic.topicTitle}
+          isResetting={isResettingTopic}
+          onCancel={() => setShowResetConfirmModal(false)}
+          onConfirm={() => void handleConfirmResetTopic()}
+        />
       )}
 
       <footer className="border-t border-[#E2E8F0] bg-white py-5 text-center text-xs text-slate-500 mt-12">

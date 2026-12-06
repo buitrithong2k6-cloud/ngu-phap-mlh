@@ -65,9 +65,18 @@ export interface FolderMetric {
   topics: TopicMetric[];
 }
 
+export interface TopicSessionProgress {
+  lastIndex: number;
+  drafts: Record<string, string | string[]>;
+}
+
+export type SessionProgressMap = Record<string, TopicSessionProgress>;
+
 export interface AppBackupPayload {
   version: 1;
   exportedAt: number;
   topicPacks: TopicPack[];
   attempts: QuestionAttempt[];
+  bookmarks?: string[];
+  sessionProgress?: SessionProgressMap;
 }
