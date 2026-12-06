@@ -1,0 +1,1471 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useState, useEffect, useCallback, Fragment } from 'react';
+import {
+  BookOpen, CheckCircle2, XCircle, Settings, Download, Upload,
+  ShieldCheck, ArrowRight, RotateCcw, Send, Check,
+  Menu, X, MessageSquareText, ArrowLeft
+} from 'lucide-react';
+import type { TopicPack, QuestionAttempt, TopicMetric, GrammarQuestion } from './types/grammar';
+import {
+  getAllTopicPacks,
+  getAllAttempts,
+  saveAttempt,
+  requestPersistentStorage,
+  exportFullBackup,
+  importFullBackup,
+  computeTopicMetrics,
+} from './services/dbService';
+import { gradeQuestion, type GradeResult } from './services/gradingEngine';
+import {
+  getStoredApiKey,
+  setStoredApiKey,
+  clearStoredApiKey,
+  getStoredModelId,
+  setStoredModelId,
+  clearStoredModelId,
+} from './services/apiKeyStorage';
+import { diagnoseGrammar, type ChatHistoryMessage } from './services/aiClient';
+
+export default function App() {
+  const [topics, setTopics] = useState<TopicPack[]>([]);
+  const [attempts, setAttempts] = useState<QuestionAttempt[]>([]);
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'practice' | 'review' | 'backup' | 'settings'>('dashboard');
+  const [selectedTopic, setSelectedTopic] = useState<TopicPack | null>(null);
+  const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
+
+  // Practice state
+  const [userAnswerMCQ, setUserAnswerMCQ] = useState<string>('');
+  const [userAnswerFill, setUserAnswerFill] = useState<string[]>([]);
+  const [userAnswerRewrite, setUserAnswerRewrite] = useState<string>('');
+
+  const [isSubmitted, setIsSubmitted] = useState(false);
+  const [lastResult, setLastResult] = useState<GradeResult | null>(null);
+
+  // AI Diagnostic State
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiResponse, setAiResponse] = useState<string>('');
+  const [aiPrompt, setAiPrompt] = useState<string>('');
+  const [aiChatHistory, setAiChatHistory] = useState<ChatHistoryMessage[]>([]);
+  const [showAiPanel, setShowAiPanel] = useState(false);
+
+  // Settings & Backup State
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [modelIdInput, setModelIdInput] = useState('');
+  const [persistStatus, setPersistStatus] = useState<boolean | null>(null);
+  const [backupJsonInput, setBackupJsonInput] = useState('');
+  const [backupMessage, setBackupMessage] = useState('');
+  const [settingsSavedMessage, setSettingsSavedMessage] = useState('');
+
+  // Mobile menu toggle
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const loadData = async () => {
+    const [loadedTopics, loadedAttempts] = await Promise.all([
+      getAllTopicPacks(),
+      getAllAttempts(),
+    ]);
+    setTopics(loadedTopics);
+    setAttempts(loadedAttempts);
+  };
+
+  useEffect(() => {
+    void loadData();
+    setApiKeyInput(getStoredApiKey());
+    setModelIdInput(getStoredModelId());
+    void requestPersistentStorage().then((res) => setPersistStatus(res));
+  }, []);
+
+  const topicMetrics: TopicMetric[] = computeTopicMetrics(topics, attempts);
+
+  const totalQuestionsAll = topicMetrics.reduce((acc, m) => acc + m.totalQuestions, 0);
+  const totalAnsweredAll = topicMetrics.reduce((acc, m) => acc + m.answeredCount, 0);
+  const totalCorrectAll = topicMetrics.reduce((acc, m) => acc + m.correctCount, 0);
+  const totalWrongAll = topicMetrics.reduce((acc, m) => acc + m.wrongCount, 0);
+
+  const resetQuestionState = useCallback(() => {
+    setUserAnswerMCQ('');
+    setUserAnswerFill([]);
+    setUserAnswerRewrite('');
+    setIsSubmitted(false);
+    setLastResult(null);
+    setAiResponse('');
+    setAiChatHistory([]);
+    setShowAiPanel(false);
+    setAiPrompt('');
+  }, []);
+
+  const startTopicPractice = (topic: TopicPack, questionIdx = 0) => {
+    setSelectedTopic(topic);
+    setCurrentQuestionIndex(questionIdx);
+    resetQuestionState();
+    setActiveTab('practice');
+  };
+
+  const currentQuestion: GrammarQuestion | undefined =
+    selectedTopic?.questions[currentQuestionIndex];
+
+  const canSubmitCurrent = (() => {
+    if (!currentQuestion || isSubmitted) return false;
+    if (currentQuestion.type === 'mcq') {
+      return userAnswerMCQ.trim().length > 0;
+    }
+    if (currentQuestion.type === 'fill_blank') {
+      const blanksCount = currentQuestion.blanks?.length ?? 0;
+      if (blanksCount === 0) return false;
+      return Array.from({ length: blanksCount }, (_, i) => (userAnswerFill[i] ?? '').trim()).some(
+        (val) => val.length > 0
+      );
+    }
+    return userAnswerRewrite.trim().length > 0;
+  })();
+
+  const handleCheckAnswer = useCallback(async () => {
+    if (!selectedTopic) return;
+    const currentQ = selectedTopic.questions[currentQuestionIndex];
+    if (!currentQ) return;
+
+    let answerPayload: string | string[] = '';
+    if (currentQ.type === 'mcq') {
+      if (!userAnswerMCQ) return;
+      answerPayload = userAnswerMCQ;
+    } else if (currentQ.type === 'fill_blank') {
+      const blanksCount = currentQ.blanks?.length ?? 0;
+      const values = Array.from({ length: blanksCount }, (_, i) => userAnswerFill[i] ?? '');
+      if (!values.some((v) => v.trim().length > 0)) return;
+      answerPayload = values;
+    } else {
+      if (!userAnswerRewrite.trim()) return;
+      answerPayload = userAnswerRewrite;
+    }
+
+    const result = gradeQuestion(currentQ, answerPayload);
+    setLastResult(result);
+    setIsSubmitted(true);
+
+    const existingAtt = attempts.find((a) => a.questionId === currentQ.id);
+    const newAttempt: QuestionAttempt = {
+      questionId: currentQ.id,
+      topicId: selectedTopic.topicId,
+      status: result.isCorrect ? 'correct' : 'wrong',
+      userAnswer: answerPayload,
+      wrongCount: (existingAtt?.wrongCount ?? 0) + (result.isCorrect ? 0 : 1),
+      updatedAt: Date.now(),
+    };
+
+    await saveAttempt(newAttempt);
+    setAttempts(await getAllAttempts());
+  }, [selectedTopic, currentQuestionIndex, userAnswerMCQ, userAnswerFill, userAnswerRewrite, attempts]);
+
+  const handleAskAI = async (customExtraPrompt?: string) => {
+    if (!selectedTopic) return;
+    const currentQ = selectedTopic.questions[currentQuestionIndex];
+    if (!currentQ) return;
+
+    setAiLoading(true);
+    setShowAiPanel(true);
+
+    try {
+      const uAns =
+        currentQ.type === 'mcq'
+          ? userAnswerMCQ
+          : currentQ.type === 'fill_blank'
+          ? userAnswerFill
+          : userAnswerRewrite;
+
+      const followUp = customExtraPrompt?.trim() || undefined;
+      const resp = await diagnoseGrammar({
+        question: currentQ,
+        userAnswer: uAns,
+        followUpMessage: followUp,
+        chatHistory: aiChatHistory,
+      });
+
+      const nextHistory: ChatHistoryMessage[] = [
+        ...aiChatHistory,
+        ...(followUp ? [{ role: 'user' as const, content: followUp }] : []),
+        { role: 'assistant' as const, content: resp },
+      ];
+      setAiChatHistory(nextHistory);
+      setAiResponse(resp);
+      if (followUp) setAiPrompt('');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Không thể lấy phản hồi từ AI.';
+      setAiResponse(`Lỗi: ${message}`);
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleNextQuestion = useCallback(() => {
+    if (!selectedTopic) return;
+    if (currentQuestionIndex < selectedTopic.questions.length - 1) {
+      setCurrentQuestionIndex((prev) => prev + 1);
+      resetQuestionState();
+    } else {
+      setActiveTab('dashboard');
+    }
+  }, [selectedTopic, currentQuestionIndex, resetQuestionState]);
+
+  // Keyboard shortcut: Enter to check answer or advance to next question
+  useEffect(() => {
+    if (activeTab !== 'practice' || !selectedTopic) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+
+      const target = event.target as HTMLElement | null;
+      if (target?.dataset.aiInput === 'true') return;
+
+      if (!isSubmitted) {
+        if (target?.tagName === 'TEXTAREA' && event.shiftKey) {
+          return;
+        }
+        if (canSubmitCurrent) {
+          event.preventDefault();
+          void handleCheckAnswer();
+        }
+      } else {
+        if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA') {
+          return;
+        }
+        event.preventDefault();
+        handleNextQuestion();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, selectedTopic, isSubmitted, canSubmitCurrent, handleCheckAnswer, handleNextQuestion]);
+
+  const wrongAttempts = attempts.filter((a) => a.status === 'wrong');
+  const wrongQuestionsList = wrongAttempts
+    .map((att) => {
+      const topic = topics.find((t) => t.topicId === att.topicId);
+      const question = topic?.questions.find((q) => q.id === att.questionId);
+      return { topic, question, attempt: att };
+    })
+    .filter(
+      (item): item is { topic: TopicPack; question: NonNullable<typeof item.question>; attempt: QuestionAttempt } =>
+        Boolean(item.topic && item.question)
+    );
+
+  const renderInlineFillBlankPrompt = (question: GrammarQuestion) => {
+    const sortedBlanks = [...(question.blanks ?? [])].sort((a, b) => a.index - b.index);
+    const blankIndexToPos = new Map<number, number>();
+    sortedBlanks.forEach((slot, pos) => {
+      blankIndexToPos.set(slot.index, pos);
+    });
+
+    const parts = question.prompt.split(/(\{\{\d+\}\})/g);
+    const matchedIndices = new Set<number>();
+
+    const inlineNodes = parts.map((part, partIdx) => {
+      const match = part.match(/^\{\{(\d+)\}\}$/);
+      if (!match) {
+        return <Fragment key={partIdx}>{part}</Fragment>;
+      }
+
+      const blankNum = Number(match[1]);
+      const slotPos = blankIndexToPos.get(blankNum);
+      if (slotPos === undefined) {
+        return <Fragment key={partIdx}>{part}</Fragment>;
+      }
+
+      matchedIndices.add(blankNum);
+      const isBlankCorrect = isSubmitted ? Boolean(lastResult?.blankResults?.[slotPos]) : null;
+      const val = userAnswerFill[slotPos] ?? '';
+
+      return (
+        <span
+          key={`blank-${blankNum}-${partIdx}`}
+          className="inline-flex items-center align-middle mx-1.5 my-1"
+        >
+          <span
+            className={`inline-flex items-center rounded-lg border overflow-hidden transition-colors duration-150 ${
+              isBlankCorrect === true
+                ? 'border-[#047857] bg-[#ECFDF5]'
+                : isBlankCorrect === false
+                ? 'border-[#B91C1C] bg-[#FEF2F2]'
+                : 'border-slate-300 bg-white focus-within:border-[#1E40AF] focus-within:ring-2 focus-within:ring-[#1E40AF]/20'
+            }`}
+          >
+            <span
+              className={`font-mono text-xs font-semibold px-2.5 min-h-[44px] inline-flex items-center select-none border-r ${
+                isBlankCorrect === true
+                  ? 'bg-[#047857] text-white border-[#047857]'
+                  : isBlankCorrect === false
+                  ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
+                  : 'bg-slate-100 text-slate-600 border-slate-200'
+              }`}
+            >
+              {blankNum}
+            </span>
+            <input
+              type="text"
+              aria-label={`Ô trống ${blankNum}`}
+              placeholder="..."
+              disabled={isSubmitted}
+              value={val}
+              onChange={(e) => {
+                const next = [...userAnswerFill];
+                next[slotPos] = e.target.value;
+                setUserAnswerFill(next);
+              }}
+              style={{ width: `${Math.max(11, val.length + 3)}ch` }}
+              className={`font-english text-base font-medium min-h-[44px] max-w-[260px] px-3 bg-transparent focus:outline-none ${
+                isBlankCorrect === true
+                  ? 'text-[#047857]'
+                  : isBlankCorrect === false
+                  ? 'text-[#B91C1C]'
+                  : 'text-slate-900 placeholder:text-slate-400'
+              }`}
+            />
+            {isBlankCorrect === true && (
+              <span className="pr-2.5 text-[#047857]" aria-label="Đúng">
+                <CheckCircle2 className="w-4 h-4" />
+              </span>
+            )}
+            {isBlankCorrect === false && (
+              <span className="pr-2.5 text-[#B91C1C]" aria-label="Sai">
+                <XCircle className="w-4 h-4" />
+              </span>
+            )}
+          </span>
+        </span>
+      );
+    });
+
+    const unreferencedBlanks = sortedBlanks.filter((b) => !matchedIndices.has(b.index));
+
+    return (
+      <div className="space-y-5">
+        <div className="font-english text-lg sm:text-[19px] leading-[2.4] text-slate-900">
+          {inlineNodes}
+        </div>
+
+        {unreferencedBlanks.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+            {unreferencedBlanks.map((b) => {
+              const slotPos = blankIndexToPos.get(b.index) ?? 0;
+              const isBlankCorrect = isSubmitted ? Boolean(lastResult?.blankResults?.[slotPos]) : null;
+              return (
+                <div
+                  key={b.index}
+                  className={`flex items-center rounded-lg border overflow-hidden ${
+                    isBlankCorrect === true
+                      ? 'border-[#047857] bg-[#ECFDF5]'
+                      : isBlankCorrect === false
+                      ? 'border-[#B91C1C] bg-[#FEF2F2]'
+                      : 'border-slate-300 bg-white focus-within:border-[#1E40AF] focus-within:ring-2 focus-within:ring-[#1E40AF]/20'
+                  }`}
+                >
+                  <span className="font-mono text-xs font-semibold px-3 min-h-[44px] inline-flex items-center bg-slate-100 text-slate-700 border-r border-slate-200">
+                    {b.index}
+                  </span>
+                  <input
+                    type="text"
+                    aria-label={`Ô trống ${b.index}`}
+                    placeholder={`Nhập đáp án ô ${b.index}...`}
+                    disabled={isSubmitted}
+                    value={userAnswerFill[slotPos] ?? ''}
+                    onChange={(e) => {
+                      const next = [...userAnswerFill];
+                      next[slotPos] = e.target.value;
+                      setUserAnswerFill(next);
+                    }}
+                    className="flex-1 min-h-[44px] px-3 font-english text-base bg-transparent focus:outline-none text-slate-900"
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col font-sans">
+      {/* Top Bar: Clean 3-Zone Academic Header */}
+      <header className="bg-white border-b border-[#E2E8F0] sticky top-0 z-50">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+          {/* Zone 1: Single-line Brand Wordmark */}
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('dashboard');
+              setMobileMenuOpen(false);
+            }}
+            className="text-base sm:text-lg font-bold tracking-tight text-slate-900 hover:text-[#1E40AF] transition-colors duration-150 whitespace-nowrap shrink-0 min-h-[44px] inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] rounded-md"
+          >
+            GrammarMaster MLH
+          </button>
+
+          {/* Zone 2: Clean Text Navigation Links */}
+          <nav className="hidden md:flex items-center gap-6" aria-label="Điều hướng chính">
+            <button
+              type="button"
+              onClick={() => setActiveTab('dashboard')}
+              className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+                activeTab === 'dashboard' || activeTab === 'practice'
+                  ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+              }`}
+            >
+              Chuyên đề
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('review')}
+              className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+                activeTab === 'review'
+                  ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+              }`}
+            >
+              Ôn câu sai
+              {wrongAttempts.length > 0 && (
+                <span className="ml-1.5 font-mono tabular-nums text-xs font-semibold text-[#B91C1C]">
+                  ({wrongAttempts.length})
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('backup')}
+              className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+                activeTab === 'backup'
+                  ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+              }`}
+            >
+              Sao lưu
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+                activeTab === 'settings'
+                  ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+              }`}
+            >
+              Cài đặt AI
+            </button>
+          </nav>
+
+          {/* Zone 3: Single Primary Action / Mobile Menu Toggle */}
+          <div className="flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (wrongAttempts.length > 0) {
+                  setActiveTab('review');
+                } else if (topics[0]) {
+                  startTopicPractice(topics[0]);
+                }
+              }}
+              className="hidden md:inline-flex items-center justify-center min-h-[44px] px-4 py-2 rounded-lg bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold whitespace-nowrap shrink-0 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2"
+            >
+              {wrongAttempts.length > 0 ? `Ôn ${wrongAttempts.length} câu sai` : 'Bắt đầu luyện'}
+            </button>
+
+            <button
+              type="button"
+              aria-label={mobileMenuOpen ? 'Đóng menu' : 'Mở menu'}
+              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+              className="md:hidden min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile Drawer */}
+        {mobileMenuOpen && (
+          <div className="md:hidden bg-white border-t border-[#E2E8F0] px-4 py-3 space-y-1">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('dashboard');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-all duration-150 active:scale-[0.98] ${
+                activeTab === 'dashboard' || activeTab === 'practice'
+                  ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
+                  : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <BookOpen className="w-4 h-4 shrink-0" />
+              <span>Chuyên đề</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('review');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-lg text-sm font-medium flex items-center justify-between transition-all duration-150 active:scale-[0.98] ${
+                activeTab === 'review'
+                  ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
+                  : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <RotateCcw className="w-4 h-4 shrink-0" />
+                <span>Ôn tập câu sai</span>
+              </span>
+              <span className="font-mono tabular-nums text-xs font-semibold text-[#B91C1C]">
+                {wrongAttempts.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('backup');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-all duration-150 active:scale-[0.98] ${
+                activeTab === 'backup'
+                  ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
+                  : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>Sao lưu / Phục hồi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('settings');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-all duration-150 active:scale-[0.98] ${
+                activeTab === 'settings'
+                  ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
+                  : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Settings className="w-4 h-4 shrink-0" />
+              <span>Cài đặt AI</span>
+            </button>
+          </div>
+        )}
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8">
+        {activeTab === 'dashboard' && (
+          <div className="space-y-8">
+            {/* Editorial Intro */}
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#E2E8F0] pb-6">
+              <div className="space-y-1.5">
+                <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+                  Luyện Ngữ Pháp Tiếng Anh — Mai Lan Hương
+                </h1>
+                <p className="text-sm sm:text-base text-slate-600 max-w-2xl">
+                  Theo dõi tỷ lệ lỗ hổng từng chuyên đề, chấm bài chuẩn hóa tự động và đối chiếu công thức giáo trình kèm trợ lý AI.
+                </p>
+              </div>
+              {persistStatus === true && (
+                <div className="inline-flex items-center gap-2 text-xs font-medium text-[#047857] shrink-0">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>Đã bật lưu trữ bền vững offline</span>
+                </div>
+              )}
+            </div>
+
+            {/* Clean Academic KPI Row */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
+                <p className="text-xs font-medium text-slate-500">Tổng số câu hỏi</p>
+                <p className="mt-2 font-mono tabular-nums text-3xl font-bold text-slate-900">
+                  {totalQuestionsAll}
+                </p>
+              </div>
+
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
+                <p className="text-xs font-medium text-slate-500">Đã làm đúng</p>
+                <p className="mt-2 font-mono tabular-nums text-3xl font-bold text-[#047857]">
+                  {totalCorrectAll}
+                </p>
+              </div>
+
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
+                <p className="text-xs font-medium text-slate-500">Đang sai · Cần ôn</p>
+                <p className="mt-2 font-mono tabular-nums text-3xl font-bold text-[#B91C1C]">
+                  {totalWrongAll}
+                </p>
+              </div>
+
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
+                <p className="text-xs font-medium text-slate-500">Tiến độ hoàn thành</p>
+                <p className="mt-2 font-mono tabular-nums text-3xl font-bold text-[#1E40AF]">
+                  {totalQuestionsAll > 0 ? Math.round((totalAnsweredAll / totalQuestionsAll) * 100) : 0}%
+                </p>
+              </div>
+            </div>
+
+            {/* Topic List Section */}
+            <section className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
+                <h2 className="text-lg font-bold text-slate-900">
+                  Bảng xếp hạng chuyên đề cần ôn tập
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Sắp xếp giảm dần theo tỷ lệ % câu cần ôn lại
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {topicMetrics.map((metric) => {
+                  const topic = topics.find((t) => t.topicId === metric.topicId);
+                  if (!topic) return null;
+                  const correctPct =
+                    metric.totalQuestions > 0 ? (metric.correctCount / metric.totalQuestions) * 100 : 0;
+                  const wrongPct =
+                    metric.totalQuestions > 0 ? (metric.wrongCount / metric.totalQuestions) * 100 : 0;
+
+                  return (
+                    <button
+                      type="button"
+                      key={topic.topicId}
+                      onClick={() => startTopicPractice(topic)}
+                      className="text-left bg-white border border-[#E2E8F0] hover:border-[#1E40AF] rounded-xl p-6 transition-all duration-150 active:scale-[0.98] flex flex-col justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2"
+                    >
+                      <div className="w-full">
+                        <div className="flex items-center gap-2 text-xs text-slate-500 mb-3">
+                          <span
+                            className={`font-mono tabular-nums font-semibold ${
+                              metric.reviewPriorityPercent > 0 ? 'text-[#B91C1C]' : 'text-[#047857]'
+                            }`}
+                          >
+                            Cần ôn {metric.reviewPriorityPercent}%
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {metric.totalQuestions} câu hỏi
+                          </span>
+                        </div>
+
+                        <h3 className="text-base font-bold text-slate-900 group-hover:text-[#1E40AF] transition-colors leading-snug mb-2">
+                          {topic.topicTitle}
+                        </h3>
+
+                        {topic.description && (
+                          <p className="text-sm text-slate-600 line-clamp-2 leading-relaxed mb-5">
+                            {topic.description}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="w-full space-y-3 pt-4 border-t border-[#E2E8F0]">
+                        <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-600">
+                          <span>
+                            Đã làm {metric.answeredCount}/{metric.totalQuestions}
+                          </span>
+                          <span>
+                            <span className="text-[#047857] font-semibold">{metric.correctCount} đúng</span>
+                            <span className="mx-1.5 text-slate-300">/</span>
+                            <span className="text-[#B91C1C] font-semibold">{metric.wrongCount} sai</span>
+                          </span>
+                        </div>
+
+                        <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden flex">
+                          <div
+                            className="bg-[#047857] h-full transition-all duration-300"
+                            style={{ width: `${correctPct}%` }}
+                          />
+                          <div
+                            className="bg-[#B91C1C] h-full transition-all duration-300"
+                            style={{ width: `${wrongPct}%` }}
+                          />
+                        </div>
+
+                        <div className="pt-1 flex items-center justify-between text-sm font-semibold text-[#1E40AF]">
+                          <span>Mở bài luyện tập</span>
+                          <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-1" />
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {activeTab === 'practice' && selectedTopic && currentQuestion && (
+          <div className="max-w-3xl mx-auto space-y-6">
+            {/* Practice Header Strip */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#E2E8F0]">
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('dashboard')}
+                  className="min-h-[44px] -ml-2 px-2 inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#1E40AF] transition-colors duration-150 active:scale-[0.98] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Danh sách chuyên đề</span>
+                </button>
+                <h2 className="text-lg sm:text-xl font-bold text-slate-900 leading-snug">
+                  {selectedTopic.topicTitle}
+                </h2>
+              </div>
+
+              <div className="flex items-center gap-2 self-start sm:self-end">
+                <button
+                  type="button"
+                  aria-label="Câu trước"
+                  disabled={currentQuestionIndex === 0}
+                  onClick={() => {
+                    if (currentQuestionIndex > 0) {
+                      setCurrentQuestionIndex((prev) => prev - 1);
+                      resetQuestionState();
+                    }
+                  }}
+                  className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+                <span className="font-mono tabular-nums text-sm font-semibold text-[#1E40AF] px-1">
+                  Câu {String(currentQuestionIndex + 1).padStart(2, '0')} / {String(selectedTopic.questions.length).padStart(2, '0')}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Câu tiếp theo"
+                  disabled={currentQuestionIndex === selectedTopic.questions.length - 1}
+                  onClick={() => {
+                    if (currentQuestionIndex < selectedTopic.questions.length - 1) {
+                      setCurrentQuestionIndex((prev) => prev + 1);
+                      resetQuestionState();
+                    }
+                  }}
+                  className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                >
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Thin Question Progress Bar */}
+            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-[#1E40AF] transition-all duration-200"
+                style={{
+                  width: `${((currentQuestionIndex + 1) / selectedTopic.questions.length) * 100}%`,
+                }}
+              />
+            </div>
+
+            {/* Main Exercise Paper Card */}
+            <article className="bg-white border border-[#E2E8F0] rounded-xl p-6 sm:p-8 space-y-6">
+              {/* Quiet Unboxed Metadata Line */}
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                <span className="font-medium text-slate-700">{currentQuestion.section}</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {currentQuestion.type === 'mcq'
+                    ? 'Trắc nghiệm'
+                    : currentQuestion.type === 'fill_blank'
+                    ? 'Điền khuyết nhiều ô trống'
+                    : 'Viết lại câu'}
+                </span>
+              </div>
+
+              {/* Exercise Body by Type */}
+              <div>
+                {currentQuestion.type === 'fill_blank' ? (
+                  renderInlineFillBlankPrompt(currentQuestion)
+                ) : currentQuestion.type === 'mcq' ? (
+                  <div className="space-y-6">
+                    <p className="font-english text-lg sm:text-[19px] font-medium text-slate-900 whitespace-pre-wrap leading-relaxed">
+                      {currentQuestion.prompt}
+                    </p>
+
+                    <div className="space-y-3" role="radiogroup" aria-label="Các phương án trả lời">
+                      {(currentQuestion.options ?? []).map((opt) => {
+                        const isSelected = userAnswerMCQ === opt.id;
+                        const isCorrectOpt = opt.id === currentQuestion.correctOptionId;
+
+                        let stateClasses =
+                          'border-[#E2E8F0] bg-white text-slate-800 hover:border-slate-400 hover:bg-slate-50/70';
+
+                        if (!isSubmitted && isSelected) {
+                          stateClasses =
+                            'border-[#1E40AF] bg-[#EFF6FF] text-[#1E3A8A] ring-1 ring-[#1E40AF]';
+                        } else if (isSubmitted && isCorrectOpt) {
+                          stateClasses = 'border-[#047857] bg-[#ECFDF5] text-[#065F46]';
+                        } else if (isSubmitted && isSelected && !isCorrectOpt) {
+                          stateClasses = 'border-[#B91C1C] bg-[#FEF2F2] text-[#991B1B]';
+                        } else if (isSubmitted) {
+                          stateClasses = 'border-[#E2E8F0] bg-slate-50/60 text-slate-500';
+                        }
+
+                        return (
+                          <button
+                            type="button"
+                            key={opt.id}
+                            role="radio"
+                            aria-checked={isSelected}
+                            disabled={isSubmitted}
+                            onClick={() => setUserAnswerMCQ(opt.id)}
+                            className={`w-full min-h-[52px] text-left px-4 py-3.5 rounded-xl border transition-all duration-150 ${
+                              !isSubmitted ? 'active:scale-[0.98] cursor-pointer' : 'cursor-default'
+                            } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 flex items-center justify-between gap-4 ${stateClasses}`}
+                          >
+                            <div className="flex items-center gap-3.5">
+                              <span
+                                className={`font-mono text-xs font-bold w-8 h-8 rounded-lg inline-flex items-center justify-center shrink-0 border ${
+                                  !isSubmitted && isSelected
+                                    ? 'bg-[#1E40AF] text-white border-[#1E40AF]'
+                                    : isSubmitted && isCorrectOpt
+                                    ? 'bg-[#047857] text-white border-[#047857]'
+                                    : isSubmitted && isSelected && !isCorrectOpt
+                                    ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
+                                    : 'bg-slate-50 text-slate-700 border-[#E2E8F0]'
+                                }`}
+                              >
+                                {opt.id}
+                              </span>
+                              <span className="font-english text-base font-medium leading-snug">
+                                {opt.text}
+                              </span>
+                            </div>
+
+                            {isSubmitted && isCorrectOpt && (
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#047857] shrink-0">
+                                <CheckCircle2 className="w-4 h-4" />
+                                <span>Đúng</span>
+                              </span>
+                            )}
+                            {isSubmitted && isSelected && !isCorrectOpt && (
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#B91C1C] shrink-0">
+                                <XCircle className="w-4 h-4" />
+                                <span>Bạn chọn</span>
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <p className="font-english text-lg sm:text-[19px] font-medium text-slate-900 whitespace-pre-wrap leading-relaxed">
+                      {currentQuestion.prompt}
+                    </p>
+                    <div>
+                      <label htmlFor="rewrite-answer" className="sr-only">
+                        Câu viết lại của bạn
+                      </label>
+                      <textarea
+                        id="rewrite-answer"
+                        rows={3}
+                        disabled={isSubmitted}
+                        placeholder="Nhập câu viết lại hoàn chỉnh (nhấn Enter để chấm bài, Shift+Enter để xuống dòng)..."
+                        value={userAnswerRewrite}
+                        onChange={(e) => setUserAnswerRewrite(e.target.value)}
+                        className={`w-full min-h-[112px] rounded-xl border p-4 font-english text-base leading-relaxed transition-colors duration-150 focus:outline-none focus:ring-2 ${
+                          isSubmitted
+                            ? lastResult?.isCorrect
+                              ? 'border-[#047857] bg-[#ECFDF5] text-[#065F46]'
+                              : 'border-[#B91C1C] bg-[#FEF2F2] text-[#991B1B]'
+                            : 'border-slate-300 bg-[#F8FAFC] text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-[#1E40AF] focus:ring-[#1E40AF]/20'
+                        }`}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Submit Action Bar Hint (Action moved to sticky bottom bar) */}
+              {!isSubmitted ? (
+                <div className="pt-4 border-t border-[#E2E8F0]">
+                  <p className="text-xs text-slate-500 text-center sm:text-left">
+                    Mẹo: Nhấn <kbd className="font-mono font-semibold text-slate-700 px-1.5 py-0.5 bg-slate-100 border border-[#E2E8F0] rounded">Enter</kbd> để kiểm tra nhanh
+                  </p>
+                </div>
+              ) : (
+                /* Post-Submission Feedback + 2 Separated Explanation Layers */
+                <div className="space-y-6 pt-5 border-t border-[#E2E8F0]">
+                  {/* Grading Verdict Banner */}
+                  <div
+                    role="status"
+                    className={`p-4 rounded-xl border flex items-start gap-3 ${
+                      lastResult?.isCorrect
+                        ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
+                        : 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+                    }`}
+                  >
+                    {lastResult?.isCorrect ? (
+                      <CheckCircle2 className="w-5 h-5 text-[#047857] shrink-0 mt-0.5" />
+                    ) : (
+                      <XCircle className="w-5 h-5 text-[#B91C1C] shrink-0 mt-0.5" />
+                    )}
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-bold">
+                        {lastResult?.isCorrect
+                          ? 'Chính xác'
+                          : 'Chưa chính xác'}
+                      </p>
+                      <p className="text-xs opacity-90">
+                        {lastResult?.isCorrect
+                          ? 'Kết quả đã được ghi nhận vào lịch sử luyện tập của bạn.'
+                          : 'Câu này đã được đưa vào danh sách Ôn tập câu sai. Xem chi tiết giải thích bên dưới.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* KHỐI 1: Giải thích theo giáo trình Mai Lan Hương (Tĩnh từ JSON) */}
+                  <section className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-5 sm:p-6 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
+                      <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                        <BookOpen className="w-4 h-4 text-[#1E40AF] shrink-0" />
+                        <span>Giải thích theo giáo trình Mai Lan Hương</span>
+                      </h3>
+                      <span className="text-xs text-slate-500 font-mono">
+                        Dữ liệu tĩnh · Offline
+                      </span>
+                    </div>
+
+                    <p className="text-sm text-slate-700 leading-relaxed">
+                      {currentQuestion.explanation}
+                    </p>
+
+                    {currentQuestion.type === 'mcq' && currentQuestion.optionExplanations && (
+                      <div className="space-y-2.5 pt-3 border-t border-[#E2E8F0]">
+                        <p className="text-xs font-semibold text-slate-600">
+                          Phân tích từng phương án
+                        </p>
+                        <div className="space-y-2">
+                          {(currentQuestion.options ?? []).map((opt) => {
+                            const isCorrectOpt = opt.id === currentQuestion.correctOptionId;
+                            const isUserPick = opt.id === userAnswerMCQ;
+                            return (
+                              <div
+                                key={opt.id}
+                                className={`p-3.5 rounded-lg border text-sm leading-relaxed ${
+                                  isCorrectOpt
+                                    ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
+                                    : isUserPick
+                                    ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+                                    : 'bg-white border-[#E2E8F0] text-slate-700'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center gap-2 mb-1">
+                                  {isCorrectOpt ? (
+                                    <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0" />
+                                  ) : (
+                                    <XCircle className="w-4 h-4 text-[#B91C1C] shrink-0" />
+                                  )}
+                                  <span className="font-mono text-xs font-bold">
+                                    {opt.id}.
+                                  </span>
+                                  <span className="font-english font-semibold">
+                                    {opt.text}
+                                  </span>
+                                  <span className="text-xs font-semibold">
+                                    — {isCorrectOpt ? 'Đáp án đúng' : isUserPick ? 'Sai (Bạn đã chọn)' : 'Phương án nhiễu'}
+                                  </span>
+                                </div>
+                                <p className="text-xs sm:text-sm pl-6 opacity-95">
+                                  {currentQuestion.optionExplanations?.[opt.id] ?? ''}
+                                </p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {currentQuestion.type === 'fill_blank' && (
+                      <div className="space-y-2 pt-3 border-t border-[#E2E8F0]">
+                        <p className="text-xs font-semibold text-slate-600">
+                          Đáp án chấp nhận cho từng ô trống
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          {[...(currentQuestion.blanks ?? [])]
+                            .sort((a, b) => a.index - b.index)
+                            .map((b, idx) => {
+                              const ok = Boolean(lastResult?.blankResults?.[idx]);
+                              return (
+                                <div
+                                  key={b.index}
+                                  className={`p-3 rounded-lg border text-sm ${
+                                    ok
+                                      ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
+                                      : 'bg-white border-[#E2E8F0] text-slate-800'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between text-xs font-semibold mb-1">
+                                    <span className="font-mono">Ô trống {b.index}</span>
+                                    <span className={ok ? 'text-[#047857]' : 'text-[#B91C1C]'}>
+                                      {ok ? 'Khớp' : 'Cần sửa'}
+                                    </span>
+                                  </div>
+                                  <p className="font-english font-semibold text-slate-900">
+                                    {b.acceptedAnswers.join('  /  ')}
+                                  </p>
+                                </div>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+
+                    {currentQuestion.type === 'rewrite' && (
+                      <div className="space-y-2 pt-3 border-t border-[#E2E8F0]">
+                        <p className="text-xs font-semibold text-slate-600">
+                          Các câu đáp án chuẩn
+                        </p>
+                        <ul className="space-y-1.5 bg-white border border-[#E2E8F0] rounded-lg p-3.5">
+                          {(currentQuestion.acceptedAnswers ?? []).map((ans, i) => (
+                            <li
+                              key={i}
+                              className="font-english text-sm font-medium text-[#047857] flex items-start gap-2"
+                            >
+                              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                              <span>{ans}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* KHỐI 2: Đánh giá lỗi sai bằng AI (3.1/3.5) — Tách biệt hoàn toàn khỏi Khối 1 */}
+                  <section className="pt-2 space-y-4">
+                    {!showAiPanel ? (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-white border border-dashed border-slate-300">
+                        <div className="space-y-0.5">
+                          <p className="text-sm font-semibold text-slate-900">
+                            Cần phân tích sâu hơn lỗi sai cá nhân?
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            Chỉ gọi Gemini API khi bạn bấm nút, giữ tiết kiệm hạn mức.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleAskAI()}
+                          className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white border-2 border-[#1E40AF] text-[#1E40AF] hover:bg-[#EFF6FF] text-sm font-semibold whitespace-nowrap shrink-0 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-2"
+                        >
+                          <MessageSquareText className="w-4 h-4" />
+                          <span>Đánh giá lỗi sai bằng AI (3.1/3.5)</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="bg-white border border-[#CBD5E1] rounded-xl p-5 sm:p-6 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
+                          <h3 className="text-sm font-bold text-[#1E40AF] flex items-center gap-2">
+                            <MessageSquareText className="w-4 h-4 shrink-0" />
+                            <span>Đánh giá lỗi sai bằng AI (3.1/3.5)</span>
+                          </h3>
+                          <span className="text-xs font-mono text-slate-500">
+                            {aiLoading ? 'Đang phản hồi...' : 'Hỏi đáp trực tiếp'}
+                          </span>
+                        </div>
+
+                        {/* Chat Messages + Smooth Loading Skeleton */}
+                        <div className="space-y-3">
+                          {aiChatHistory.map((msg, idx) => (
+                            <div
+                              key={idx}
+                              className={`rounded-xl p-4 text-sm leading-relaxed whitespace-pre-wrap ${
+                                msg.role === 'user'
+                                  ? 'bg-[#EFF6FF] border border-[#BFDBFE] text-[#1E3A8A] ml-6'
+                                  : 'bg-[#F8FAFC] border border-[#E2E8F0] text-slate-800'
+                              }`}
+                            >
+                              <p className="text-xs font-semibold mb-1 text-slate-500">
+                                {msg.role === 'user' ? 'Câu hỏi của bạn' : 'Phân tích từ gia sư AI'}
+                              </p>
+                              <div>{msg.content}</div>
+                            </div>
+                          ))}
+
+                          {!aiLoading && aiChatHistory.length === 0 && aiResponse && (
+                            <div
+                              className={`rounded-xl p-4 text-sm leading-relaxed whitespace-pre-wrap border ${
+                                aiResponse.startsWith('Lỗi:')
+                                  ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+                                  : 'bg-[#F8FAFC] border-[#E2E8F0] text-slate-800'
+                              }`}
+                            >
+                              {aiResponse}
+                            </div>
+                          )}
+
+                          {aiLoading && (
+                            <div
+                              className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-4 space-y-3"
+                              aria-busy="true"
+                              aria-label="Đang tải phân tích từ AI"
+                            >
+                              <div className="h-3.5 w-36 bg-slate-200 rounded animate-pulse" />
+                              <div className="space-y-2">
+                                <div className="h-3 w-full bg-slate-200 rounded animate-pulse" />
+                                <div className="h-3 w-11/12 bg-slate-200 rounded animate-pulse" />
+                                <div className="h-3 w-4/5 bg-slate-200 rounded animate-pulse" />
+                              </div>
+                              <div className="pt-1 space-y-2">
+                                <div className="h-3 w-5/6 bg-slate-200 rounded animate-pulse" />
+                                <div className="h-3 w-2/3 bg-slate-200 rounded animate-pulse" />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Follow-up Question Input */}
+                        <div className="flex items-center gap-2 pt-2">
+                          <input
+                            type="text"
+                            data-ai-input="true"
+                            placeholder="Đặt câu hỏi thêm về điểm ngữ pháp này..."
+                            value={aiPrompt}
+                            onChange={(e) => setAiPrompt(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && aiPrompt.trim() && !aiLoading) {
+                                e.preventDefault();
+                                void handleAskAI(aiPrompt);
+                              }
+                            }}
+                            className="flex-1 min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Gửi câu hỏi cho AI"
+                            disabled={aiLoading || !aiPrompt.trim()}
+                            onClick={() => void handleAskAI(aiPrompt)}
+                            className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-1.5 shrink-0"
+                          >
+                            <Send className="w-4 h-4" />
+                            <span className="hidden sm:inline">Gửi</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Next Question Hint */}
+                  <div className="pt-4 border-t border-[#E2E8F0]">
+                    <p className="text-xs text-slate-500 text-center sm:text-left">
+                      Nhấn <kbd className="font-mono font-semibold text-slate-700 px-1.5 py-0.5 bg-slate-100 border border-[#E2E8F0] rounded">Enter</kbd> để sang câu tiếp theo
+                    </p>
+                  </div>
+                </div>
+              )}
+            </article>
+
+            {/* Sticky Bottom Action Bar */}
+            <div className="sticky bottom-0 z-20 bg-white/95 backdrop-blur border-t border-slate-200 shadow-lg py-3 px-4 sm:px-6 pb-[env(safe-area-inset-bottom)] rounded-xl">
+              <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  disabled={currentQuestionIndex === 0}
+                  onClick={() => {
+                    if (currentQuestionIndex > 0) {
+                      setCurrentQuestionIndex((prev) => prev - 1);
+                      resetQuestionState();
+                    }
+                  }}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-sm font-semibold transition-all inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span className="hidden sm:inline">Câu trước</span>
+                </button>
+
+                <div className="text-xs text-slate-500 font-mono hidden md:block truncate">
+                  {selectedTopic.topicTitle} · Câu {currentQuestionIndex + 1}/{selectedTopic.questions.length}
+                </div>
+
+                {!isSubmitted ? (
+                  <button
+                    type="button"
+                    disabled={!canSubmitCurrent}
+                    onClick={() => void handleCheckAnswer()}
+                    className="min-h-[44px] px-6 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-2 shadow-sm"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>Kiểm tra đáp án</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleNextQuestion}
+                    className="min-h-[44px] px-6 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#047857] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-2 shadow-sm"
+                  >
+                    <span>
+                      {currentQuestionIndex < selectedTopic.questions.length - 1
+                        ? 'Câu tiếp theo'
+                        : 'Hoàn thành chuyên đề'}
+                    </span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'review' && (
+          <div className="space-y-6 max-w-4xl mx-auto">
+            <div className="border-b border-[#E2E8F0] pb-5">
+              <h1 className="text-2xl font-bold text-slate-900">Ôn tập các câu trả lời sai</h1>
+              <p className="text-sm text-slate-600 mt-1">
+                Khi làm lại đúng, câu hỏi sẽ tự động chuyển sang trạng thái hoàn thành và giảm tỷ lệ % cần ôn tập.
+              </p>
+            </div>
+
+            {wrongQuestionsList.length === 0 ? (
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-10 text-center space-y-4">
+                <div className="w-12 h-12 rounded-full bg-[#ECFDF5] text-[#047857] inline-flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-6 h-6" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-lg font-bold text-slate-900">Không có câu sai nào cần ôn lại</h2>
+                  <p className="text-sm text-slate-600">
+                    Bạn đã xử lý xong các lỗi sai hoặc chưa ghi nhận câu trả lời sai nào.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('dashboard')}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
+                >
+                  Quay về danh sách chuyên đề
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {wrongQuestionsList.map((item) => (
+                  <div
+                    key={item.question.id}
+                    className="bg-white border border-[#E2E8F0] rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        <span className="font-semibold text-slate-700">{item.topic.topicTitle}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{item.question.section}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums font-semibold text-[#B91C1C]">
+                          Sai {item.attempt.wrongCount} lần
+                        </span>
+                      </div>
+                      <h3 className="font-english text-base font-medium text-slate-900 leading-relaxed">
+                        {item.question.prompt}
+                      </h3>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const qIdx = item.topic.questions.findIndex((q) => q.id === item.question.id);
+                        startTopicPractice(item.topic, qIdx !== -1 ? qIdx : 0);
+                      }}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1E40AF] text-sm font-semibold whitespace-nowrap shrink-0 transition-all duration-150 active:scale-[0.98] inline-flex items-center justify-center gap-1.5"
+                    >
+                      <span>Làm lại</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'backup' && (
+          <div className="max-w-2xl mx-auto space-y-6">
+            <div className="border-b border-[#E2E8F0] pb-5">
+              <h1 className="text-2xl font-bold text-slate-900">Sao lưu & Phục hồi dữ liệu</h1>
+              <p className="text-sm text-slate-600 mt-1">
+                Xuất toàn bộ chuyên đề và lịch sử điểm yếu sang tệp JSON hoặc khôi phục lại trên thiết bị khác.
+              </p>
+            </div>
+
+            <div className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-6">
+              <div className="space-y-3">
+                <h2 className="text-base font-bold text-slate-900">1. Xuất tệp sao lưu (.json)</h2>
+                <p className="text-sm text-slate-600">
+                  Bao gồm toàn bộ bộ đề đã nạp và lịch sử đúng/sai từng câu trong IndexedDB.
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const payload = await exportFullBackup();
+                    const json = JSON.stringify(payload, null, 2);
+                    const blob = new Blob([json], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `grammarmaster-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Tải xuống tệp Backup (.json)</span>
+                </button>
+              </div>
+
+              <hr className="border-[#E2E8F0]" />
+
+              <div className="space-y-4">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">2. Khôi phục từ bản sao lưu</h2>
+                  <p className="text-sm text-slate-600 mt-0.5">
+                    Chọn tệp JSON đã tải trước đó hoặc dán trực tiếp nội dung JSON vào ô bên dưới.
+                  </p>
+                </div>
+
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    try {
+                      const text = await file.text();
+                      await importFullBackup(text);
+                      setBackupMessage('Khôi phục dữ liệu thành công!');
+                      await loadData();
+                    } catch (err: unknown) {
+                      const message = err instanceof Error ? err.message : 'Định dạng tệp không hợp lệ.';
+                      setBackupMessage(`Khôi phục thất bại: ${message}`);
+                    }
+                  }}
+                  className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
+                />
+
+                <textarea
+                  rows={4}
+                  placeholder="Hoặc dán nội dung JSON sao lưu vào đây..."
+                  value={backupJsonInput}
+                  onChange={(e) => setBackupJsonInput(e.target.value)}
+                  className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                />
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!backupJsonInput.trim()) return;
+                    try {
+                      await importFullBackup(backupJsonInput);
+                      setBackupMessage('Khôi phục dữ liệu thành công!');
+                      setBackupJsonInput('');
+                      await loadData();
+                    } catch (err: unknown) {
+                      const message = err instanceof Error ? err.message : 'Định dạng JSON không hợp lệ.';
+                      setBackupMessage(`Khôi phục thất bại: ${message}`);
+                    }
+                  }}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Khôi phục từ JSON</span>
+                </button>
+
+                {backupMessage && (
+                  <p
+                    className={`text-sm font-medium ${
+                      backupMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
+                    }`}
+                  >
+                    {backupMessage}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'settings' && (
+          <div className="max-w-xl mx-auto space-y-6">
+            <div className="border-b border-[#E2E8F0] pb-5">
+              <h1 className="text-2xl font-bold text-slate-900">Cài đặt Gemini API & Model</h1>
+              <p className="text-sm text-slate-600 mt-1">
+                Nhập API Key cá nhân để dùng tính năng Đánh giá lỗi sai bằng AI (3.1/3.5), kể cả khi chạy tĩnh trên GitHub Pages.
+              </p>
+            </div>
+
+            <div className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-5">
+              <div className="space-y-1.5">
+                <label htmlFor="gemini-api-key" className="block text-sm font-semibold text-slate-800">
+                  Gemini API Key cá nhân
+                </label>
+                <input
+                  id="gemini-api-key"
+                  type="password"
+                  placeholder="Nhập API Key (AIzaSy...)"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-900 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                />
+                <p className="text-xs text-slate-500">
+                  Key chỉ lưu cục bộ trong localStorage trên trình duyệt của bạn, không gửi đi bất kỳ đâu ngoài yêu cầu Gemini.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="gemini-model-id" className="block text-sm font-semibold text-slate-800">
+                  Tùy chỉnh Model ID (tùy chọn)
+                </label>
+                <input
+                  id="gemini-model-id"
+                  type="text"
+                  placeholder="Mặc định: gemini-3.1-flash-lite-preview → gemini-3.5-flash-lite"
+                  value={modelIdInput}
+                  onChange={(e) => setModelIdInput(e.target.value)}
+                  className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-900 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                />
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStoredApiKey(apiKeyInput);
+                    setStoredModelId(modelIdInput);
+                    setSettingsSavedMessage('Đã lưu cài đặt thành công.');
+                  }}
+                  className="flex-1 min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
+                >
+                  Lưu cài đặt
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearStoredApiKey();
+                    clearStoredModelId();
+                    setApiKeyInput('');
+                    setModelIdInput('');
+                    setSettingsSavedMessage('Đã xóa API Key và Model tùy chỉnh.');
+                  }}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-white border border-[#FECACA] text-[#B91C1C] hover:bg-[#FEF2F2] text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
+                >
+                  Xóa Key
+                </button>
+              </div>
+
+              {settingsSavedMessage && (
+                <p className="text-sm font-medium text-[#047857]">{settingsSavedMessage}</p>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+
+      <footer className="border-t border-[#E2E8F0] bg-white py-5 text-center text-xs text-slate-500 mt-12">
+        <p>GrammarMaster MLH · Luyện Ngữ Pháp Tiếng Anh (Mai Lan Hương – Nguyễn Thanh Loan)</p>
+      </footer>
+    </div>
+  );
+}

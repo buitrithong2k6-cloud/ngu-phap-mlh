@@ -1,0 +1,6 @@
+{
+  "name": "GrammarMaster MLH",
+  "description": "Ứng dụng PWA luyện tập chuyên sâu ngữ pháp tiếng Anh Mai Lan Hương với AI hỗ trợ và lưu trữ offline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
