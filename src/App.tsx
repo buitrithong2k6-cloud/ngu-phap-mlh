@@ -7,9 +7,16 @@ import { useState, useEffect, useCallback, Fragment } from 'react';
 import {
   BookOpen, CheckCircle2, XCircle, Settings, Download, Upload,
   ShieldCheck, ArrowRight, RotateCcw, Send, Check,
-  Menu, X, MessageSquareText, ArrowLeft
+  Menu, X, MessageSquareText, ArrowLeft,
+  Folder, FolderOpen, FolderPlus, Pencil, Trash2, FolderInput
 } from 'lucide-react';
-import type { TopicPack, QuestionAttempt, TopicMetric, GrammarQuestion } from './types/grammar';
+import type {
+  TopicPack,
+  QuestionAttempt,
+  TopicMetric,
+  FolderMetric,
+  GrammarQuestion,
+} from './types/grammar';
 import {
   getAllTopicPacks,
   getAllAttempts,
@@ -18,6 +25,15 @@ import {
   exportFullBackup,
   importFullBackup,
   computeTopicMetrics,
+  computeFolderMetrics,
+  importTopicPack,
+  updateTopicFolder,
+  renameFolder,
+  deleteFolder,
+  getCustomFolders,
+  createFolder,
+  renameTopicPack,
+  deleteTopicPack,
 } from './services/dbService';
 import { gradeQuestion, type GradeResult } from './services/gradingEngine';
 import {
@@ -60,6 +76,35 @@ export default function App() {
   const [backupMessage, setBackupMessage] = useState('');
   const [settingsSavedMessage, setSettingsSavedMessage] = useState('');
 
+  // Topic Import State
+  const [showTopicModal, setShowTopicModal] = useState(false);
+  const [topicJsonInput, setTopicJsonInput] = useState('');
+  const [topicFolderInput, setTopicFolderInput] = useState('');
+  const [topicImportMessage, setTopicImportMessage] = useState('');
+  const [backupTopicJsonInput, setBackupTopicJsonInput] = useState('');
+  const [backupTopicMessage, setBackupTopicMessage] = useState('');
+
+  // Folder Navigation & Management State
+  const [selectedFolder, setSelectedFolder] = useState<{
+    folderTitle: string;
+    isUncategorized: boolean;
+  } | null>(null);
+  const [questionOriginTopicMap, setQuestionOriginTopicMap] = useState<Record<string, string>>({});
+  const [folderRevision, setFolderRevision] = useState(0);
+  const [showCreateFolderModal, setShowCreateFolderModal] = useState(false);
+  const [createFolderInput, setCreateFolderInput] = useState('');
+  const [createFolderError, setCreateFolderError] = useState('');
+  const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
+  const [renameFolderInput, setRenameFolderInput] = useState('');
+  const [renameFolderError, setRenameFolderError] = useState('');
+  const [deletingFolder, setDeletingFolder] = useState<string | null>(null);
+  const [movingTopic, setMovingTopic] = useState<TopicPack | null>(null);
+  const [moveFolderInput, setMoveFolderInput] = useState('');
+  const [renamingTopic, setRenamingTopic] = useState<TopicPack | null>(null);
+  const [renameTopicInput, setRenameTopicInput] = useState('');
+  const [renameTopicError, setRenameTopicError] = useState('');
+  const [deletingTopic, setDeletingTopic] = useState<TopicPack | null>(null);
+
   // Mobile menu toggle
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -70,6 +115,7 @@ export default function App() {
     ]);
     setTopics(loadedTopics);
     setAttempts(loadedAttempts);
+    setFolderRevision((prev) => prev + 1);
   };
 
   useEffect(() => {
@@ -79,7 +125,26 @@ export default function App() {
     void requestPersistentStorage().then((res) => setPersistStatus(res));
   }, []);
 
+  void folderRevision;
   const topicMetrics: TopicMetric[] = computeTopicMetrics(topics, attempts);
+  const folderMetrics: FolderMetric[] = computeFolderMetrics(topics, attempts);
+
+  const existingFolderNames = Array.from(
+    new Set([
+      ...getCustomFolders(),
+      ...topics
+        .map((t) => t.folderTitle?.trim())
+        .filter((name): name is string => Boolean(name && name.length > 0)),
+    ])
+  ).sort((a, b) => a.localeCompare(b, 'vi'));
+
+  const activeFolderMetric = selectedFolder
+    ? folderMetrics.find(
+        (f) =>
+          f.isUncategorized === selectedFolder.isUncategorized &&
+          f.folderTitle === selectedFolder.folderTitle
+      ) ?? null
+    : null;
 
   const totalQuestionsAll = topicMetrics.reduce((acc, m) => acc + m.totalQuestions, 0);
   const totalAnsweredAll = topicMetrics.reduce((acc, m) => acc + m.answeredCount, 0);
@@ -99,10 +164,145 @@ export default function App() {
   }, []);
 
   const startTopicPractice = (topic: TopicPack, questionIdx = 0) => {
+    setQuestionOriginTopicMap({});
     setSelectedTopic(topic);
     setCurrentQuestionIndex(questionIdx);
     resetQuestionState();
     setActiveTab('practice');
+  };
+
+  const startFolderWrongReview = (folder: FolderMetric) => {
+    const attemptMap = new Map<string, QuestionAttempt>();
+    for (const att of attempts) {
+      attemptMap.set(`${att.topicId}::${att.questionId}`, att);
+    }
+
+    const wrongQuestions: GrammarQuestion[] = [];
+    const originMap: Record<string, string> = {};
+
+    for (const topicMetric of folder.topics) {
+      const pack = topics.find((t) => t.topicId === topicMetric.topicId);
+      if (!pack) continue;
+      for (const q of pack.questions) {
+        const att = attemptMap.get(`${pack.topicId}::${q.id}`);
+        if (att && att.status === 'wrong') {
+          wrongQuestions.push(q);
+          originMap[q.id] = pack.topicId;
+        }
+      }
+    }
+
+    if (wrongQuestions.length === 0) return;
+
+    const reviewPack: TopicPack = {
+      topicId: `__folder_review__:${folder.isUncategorized ? 'uncategorized' : folder.folderTitle}`,
+      topicTitle: `Ôn câu sai · ${folder.folderTitle}`,
+      folderTitle: folder.isUncategorized ? undefined : folder.folderTitle,
+      questions: wrongQuestions,
+      importedAt: Date.now(),
+    };
+
+    setQuestionOriginTopicMap(originMap);
+    setSelectedTopic(reviewPack);
+    setCurrentQuestionIndex(0);
+    resetQuestionState();
+    setActiveTab('practice');
+  };
+
+  const handleCreateFolderSubmit = () => {
+    const trimmed = createFolderInput.trim();
+    if (!trimmed) {
+      setCreateFolderError('Vui lòng nhập tên thư mục.');
+      return;
+    }
+    if (trimmed.toLowerCase() === 'chưa phân loại') {
+      setCreateFolderError('Không thể dùng tên "Chưa phân loại".');
+      return;
+    }
+    if (existingFolderNames.some((name) => name.toLowerCase() === trimmed.toLowerCase())) {
+      setCreateFolderError('Thư mục này đã tồn tại.');
+      return;
+    }
+    createFolder(trimmed);
+    setShowCreateFolderModal(false);
+    setCreateFolderInput('');
+    setCreateFolderError('');
+    setFolderRevision((prev) => prev + 1);
+  };
+
+  const handleRenameFolderSubmit = async () => {
+    if (!renamingFolder) return;
+    const trimmed = renameFolderInput.trim();
+    if (!trimmed) {
+      setRenameFolderError('Vui lòng nhập tên thư mục mới.');
+      return;
+    }
+    if (trimmed.toLowerCase() === 'chưa phân loại') {
+      setRenameFolderError('Không thể đổi tên thành "Chưa phân loại".');
+      return;
+    }
+    await renameFolder(renamingFolder, trimmed);
+    if (
+      selectedFolder &&
+      !selectedFolder.isUncategorized &&
+      selectedFolder.folderTitle === renamingFolder
+    ) {
+      setSelectedFolder({ folderTitle: trimmed, isUncategorized: false });
+    }
+    setRenamingFolder(null);
+    setRenameFolderInput('');
+    setRenameFolderError('');
+    await loadData();
+  };
+
+  const handleConfirmDeleteFolder = async () => {
+    if (!deletingFolder) return;
+    await deleteFolder(deletingFolder);
+    if (
+      selectedFolder &&
+      !selectedFolder.isUncategorized &&
+      selectedFolder.folderTitle === deletingFolder
+    ) {
+      setSelectedFolder(null);
+    }
+    setDeletingFolder(null);
+    await loadData();
+  };
+
+  const handleMoveTopicSubmit = async () => {
+    if (!movingTopic) return;
+    const nextFolder = moveFolderInput.trim() || undefined;
+    await updateTopicFolder(movingTopic.topicId, nextFolder);
+    setMovingTopic(null);
+    setMoveFolderInput('');
+    await loadData();
+  };
+
+  const handleRenameTopicSubmit = async () => {
+    if (!renamingTopic) return;
+    const trimmed = renameTopicInput.trim();
+    if (!trimmed) {
+      setRenameTopicError('Vui lòng nhập tên bài tập mới.');
+      return;
+    }
+    await renameTopicPack(renamingTopic.topicId, trimmed);
+    if (selectedTopic && selectedTopic.topicId === renamingTopic.topicId) {
+      setSelectedTopic({ ...selectedTopic, topicTitle: trimmed });
+    }
+    setRenamingTopic(null);
+    setRenameTopicInput('');
+    setRenameTopicError('');
+    await loadData();
+  };
+
+  const handleConfirmDeleteTopic = async () => {
+    if (!deletingTopic) return;
+    await deleteTopicPack(deletingTopic.topicId);
+    if (selectedTopic && selectedTopic.topicId === deletingTopic.topicId) {
+      setSelectedTopic(null);
+    }
+    setDeletingTopic(null);
+    await loadData();
   };
 
   const currentQuestion: GrammarQuestion | undefined =
@@ -146,10 +346,11 @@ export default function App() {
     setLastResult(result);
     setIsSubmitted(true);
 
+    const resolvedTopicId = questionOriginTopicMap[currentQ.id] ?? selectedTopic.topicId;
     const existingAtt = attempts.find((a) => a.questionId === currentQ.id);
     const newAttempt: QuestionAttempt = {
       questionId: currentQ.id,
-      topicId: selectedTopic.topicId,
+      topicId: resolvedTopicId,
       status: result.isCorrect ? 'correct' : 'wrong',
       userAnswer: answerPayload,
       wrongCount: (existingAtt?.wrongCount ?? 0) + (result.isCorrect ? 0 : 1),
@@ -158,7 +359,15 @@ export default function App() {
 
     await saveAttempt(newAttempt);
     setAttempts(await getAllAttempts());
-  }, [selectedTopic, currentQuestionIndex, userAnswerMCQ, userAnswerFill, userAnswerRewrite, attempts]);
+  }, [
+    selectedTopic,
+    currentQuestionIndex,
+    userAnswerMCQ,
+    userAnswerFill,
+    userAnswerRewrite,
+    attempts,
+    questionOriginTopicMap,
+  ]);
 
   const handleAskAI = async (customExtraPrompt?: string) => {
     if (!selectedTopic) return;
@@ -397,6 +606,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
+              setSelectedFolder(null);
               setActiveTab('dashboard');
               setMobileMenuOpen(false);
             }}
@@ -409,7 +619,10 @@ export default function App() {
           <nav className="hidden md:flex items-center gap-6" aria-label="Điều hướng chính">
             <button
               type="button"
-              onClick={() => setActiveTab('dashboard')}
+              onClick={() => {
+                setSelectedFolder(null);
+                setActiveTab('dashboard');
+              }}
               className={`min-h-[44px] px-1 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
                 activeTab === 'dashboard' || activeTab === 'practice'
                   ? 'border-[#1E40AF] text-[#1E40AF] font-semibold'
@@ -491,6 +704,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setSelectedFolder(null);
                 setActiveTab('dashboard');
                 setMobileMenuOpen(false);
               }}
@@ -560,132 +774,530 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8">
         {activeTab === 'dashboard' && (
-          <div className="space-y-8">
-            {/* Editorial Intro */}
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#E2E8F0] pb-6">
-              <div className="space-y-1.5">
-                <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+          <div className="space-y-5">
+            {/* Compact Top Intro + Overview Strip */}
+            <div className="space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 text-balance">
                   Luyện Ngữ Pháp Tiếng Anh — Mai Lan Hương
                 </h1>
+                {persistStatus === true && (
+                  <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#047857] shrink-0">
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>Đã bật lưu trữ bền vững offline</span>
+                  </div>
+                )}
               </div>
-              {persistStatus === true && (
-                <div className="inline-flex items-center gap-2 text-xs font-medium text-[#047857] shrink-0">
-                  <ShieldCheck className="w-4 h-4 shrink-0" />
-                  <span>Đã bật lưu trữ bền vững offline</span>
+
+              {/* Compact 2-Column Overview Bar */}
+              <div className="bg-white border border-[#E2E8F0] rounded-xl px-4 py-3 grid grid-cols-2 lg:grid-cols-4 gap-x-5 gap-y-2">
+                <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-slate-100 pb-1.5 lg:pb-0 lg:border-r lg:pr-5">
+                  <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Tổng câu</span>
+                  <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-slate-900">
+                    {totalQuestionsAll}
+                  </span>
                 </div>
-              )}
-            </div>
 
-            {/* Clean Academic KPI Row */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
-                <p className="text-xs font-medium text-slate-500">Tổng số câu hỏi</p>
-                <p className="mt-2 font-mono tabular-nums text-3xl font-bold text-slate-900">
-                  {totalQuestionsAll}
-                </p>
-              </div>
+                <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-slate-100 pb-1.5 lg:pb-0 lg:border-r lg:pr-5">
+                  <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Đã đúng</span>
+                  <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#047857]">
+                    {totalCorrectAll}
+                  </span>
+                </div>
 
-              <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
-                <p className="text-xs font-medium text-slate-500">Đã làm đúng</p>
-                <p className="mt-2 font-mono tabular-nums text-3xl font-bold text-[#047857]">
-                  {totalCorrectAll}
-                </p>
-              </div>
+                <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0 lg:border-r lg:pr-5">
+                  <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Cần ôn</span>
+                  <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#B91C1C]">
+                    {totalWrongAll}
+                  </span>
+                </div>
 
-              <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
-                <p className="text-xs font-medium text-slate-500">Đang sai · Cần ôn</p>
-                <p className="mt-2 font-mono tabular-nums text-3xl font-bold text-[#B91C1C]">
-                  {totalWrongAll}
-                </p>
-              </div>
-
-              <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
-                <p className="text-xs font-medium text-slate-500">Tiến độ hoàn thành</p>
-                <p className="mt-2 font-mono tabular-nums text-3xl font-bold text-[#1E40AF]">
-                  {totalQuestionsAll > 0 ? Math.round((totalAnsweredAll / totalQuestionsAll) * 100) : 0}%
-                </p>
+                <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0">
+                  <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Tiến độ</span>
+                  <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#1E40AF]">
+                    {totalQuestionsAll > 0 ? Math.round((totalAnsweredAll / totalQuestionsAll) * 100) : 0}%
+                  </span>
+                </div>
               </div>
             </div>
 
-            {/* Topic List Section */}
-            <section className="space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
-                <h2 className="text-lg font-bold text-slate-900">
-                  Bảng xếp hạng chuyên đề cần ôn tập
-                </h2>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                {topicMetrics.map((metric) => {
-                  const topic = topics.find((t) => t.topicId === metric.topicId);
-                  if (!topic) return null;
-                  const correctPct =
-                    metric.totalQuestions > 0 ? (metric.correctCount / metric.totalQuestions) * 100 : 0;
-                  const wrongPct =
-                    metric.totalQuestions > 0 ? (metric.wrongCount / metric.totalQuestions) * 100 : 0;
-
-                  return (
+            {/* Folder & Topic List Section */}
+            {!activeFolderMetric ? (
+              <section className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                      Danh sách thư mục chuyên đề
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Ưu tiên thư mục cần ôn lên trên · Chạm vào thư mục để mở các bài tập con
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2.5 shrink-0">
                     <button
                       type="button"
-                      key={topic.topicId}
-                      onClick={() => startTopicPractice(topic)}
-                      className="text-left bg-white border border-[#E2E8F0] hover:border-[#1E40AF] rounded-xl p-6 transition-all duration-150 active:scale-[0.98] flex flex-col justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2"
+                      onClick={() => {
+                        setTopicJsonInput('');
+                        setTopicFolderInput('');
+                        setTopicImportMessage('');
+                        setShowTopicModal(true);
+                      }}
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-xs sm:text-sm font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.98] shadow-sm min-h-[44px]"
                     >
-                      <div className="w-full">
-                        <div className="flex items-center gap-2 text-xs text-slate-500 mb-3">
+                      <Upload className="w-4 h-4 shrink-0" />
+                      <span>+ Nạp chuyên đề JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreateFolderInput('');
+                        setCreateFolderError('');
+                        setShowCreateFolderModal(true);
+                      }}
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs sm:text-sm font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.98] min-h-[44px]"
+                    >
+                      <FolderPlus className="w-4 h-4 shrink-0 text-[#1E40AF]" />
+                      <span>+ Tạo thư mục</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {folderMetrics.map((folder) => {
+                    const isEmptyFolder = folder.topicCount === 0;
+                    const correctPct =
+                      folder.totalQuestions > 0 ? (folder.correctCount / folder.totalQuestions) * 100 : 0;
+                    const wrongPct =
+                      folder.totalQuestions > 0 ? (folder.wrongCount / folder.totalQuestions) * 100 : 0;
+                    const folderKey = `${folder.isUncategorized ? 'uncat' : 'named'}::${folder.folderTitle}`;
+
+                    const leftBorderClass = isEmptyFolder
+                      ? 'border-l-[#94A3B8]'
+                      : folder.reviewPriorityPercent > 30
+                      ? 'border-l-[#B91C1C]'
+                      : folder.reviewPriorityPercent >= 10
+                      ? 'border-l-[#D97706]'
+                      : 'border-l-[#047857]';
+
+                    const priorityTextClass = isEmptyFolder
+                      ? 'text-slate-500'
+                      : folder.reviewPriorityPercent > 30
+                      ? 'text-[#B91C1C]'
+                      : folder.reviewPriorityPercent >= 10
+                      ? 'text-[#D97706]'
+                      : 'text-[#047857]';
+
+                    const previewTopics = folder.topics.slice(0, 3);
+                    const remainingCount = Math.max(0, folder.topics.length - 3);
+
+                    return (
+                      <div
+                        key={folderKey}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() =>
+                          setSelectedFolder({
+                            folderTitle: folder.folderTitle,
+                            isUncategorized: folder.isUncategorized,
+                          })
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedFolder({
+                              folderTitle: folder.folderTitle,
+                              isUncategorized: folder.isUncategorized,
+                            });
+                          }
+                        }}
+                        className={`text-left bg-white border border-[#E2E8F0] border-l-4 ${leftBorderClass} hover:border-slate-300 hover:shadow-sm rounded-xl p-5 transition-all duration-150 flex flex-col justify-between group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2`}
+                      >
+                        <div className="w-full space-y-3 mb-4">
+                          {/* Top Row: Folder Icon + Priority Meta + Edit/Delete Actions */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0 pt-0.5">
+                              <span
+                                className={`w-9 h-9 rounded-lg inline-flex items-center justify-center shrink-0 border ${
+                                  folder.isUncategorized || isEmptyFolder
+                                    ? 'bg-slate-50 border-[#E2E8F0] text-slate-500'
+                                    : 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1E40AF]'
+                                }`}
+                              >
+                                <Folder className="w-4 h-4" />
+                              </span>
+                              <div className="min-w-0">
+                                <p className={`font-mono tabular-nums text-xs font-semibold ${priorityTextClass}`}>
+                                  {isEmptyFolder ? 'Thư mục trống' : `Cần ôn ${folder.reviewPriorityPercent}%`}
+                                </p>
+                                <p className="text-xs font-mono tabular-nums text-slate-500">
+                                  {folder.topicCount} bài · {folder.totalQuestions} câu
+                                </p>
+                              </div>
+                            </div>
+
+                            {!folder.isUncategorized && (
+                              <div className="flex items-center gap-1 shrink-0 -mr-1 -mt-1">
+                                <button
+                                  type="button"
+                                  title="Đổi tên thư mục"
+                                  aria-label={`Đổi tên thư mục ${folder.folderTitle}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setRenamingFolder(folder.folderTitle);
+                                    setRenameFolderInput(folder.folderTitle);
+                                    setRenameFolderError('');
+                                  }}
+                                  className="min-w-[40px] min-h-[40px] w-10 h-10 inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#1E40AF] hover:bg-[#EFF6FF] transition-colors"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Xóa thư mục"
+                                  aria-label={`Xóa thư mục ${folder.folderTitle}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDeletingFolder(folder.folderTitle);
+                                  }}
+                                  className="min-w-[40px] min-h-[40px] w-10 h-10 inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#B91C1C] hover:bg-[#FEF2F2] transition-colors"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Folder Title */}
+                          <h3 className="text-base font-bold text-slate-900 group-hover:text-[#1E40AF] transition-colors leading-snug">
+                            {folder.folderTitle}
+                          </h3>
+
+                          {/* Sub-topic Preview List (max 3) */}
+                          <div className="space-y-1 pt-0.5">
+                            {isEmptyFolder ? (
+                              <p className="text-xs italic text-slate-400 leading-relaxed">
+                                Thư mục trống — bấm Nạp JSON hoặc chuyển bài vào đây
+                              </p>
+                            ) : (
+                              <>
+                                {previewTopics.map((t) => (
+                                  <div
+                                    key={t.topicId}
+                                    className="flex items-center gap-1.5 text-xs text-slate-600"
+                                  >
+                                    <span className="text-slate-300 shrink-0" aria-hidden="true">•</span>
+                                    <span className="truncate">{t.topicTitle}</span>
+                                  </div>
+                                ))}
+                                {remainingCount > 0 && (
+                                  <p className="text-xs font-medium text-slate-500 pl-3">
+                                    +{remainingCount} bài khác
+                                  </p>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="w-full space-y-2.5 pt-3 border-t border-[#E2E8F0]">
+                          <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-600">
+                            <span>
+                              Đã làm {folder.answeredCount}/{folder.totalQuestions}
+                            </span>
+                            <span>
+                              <span className="text-[#047857] font-semibold">{folder.correctCount} đúng</span>
+                              <span className="mx-1.5 text-slate-300">/</span>
+                              <span className="text-[#B91C1C] font-semibold">{folder.wrongCount} sai</span>
+                            </span>
+                          </div>
+
+                          <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden flex">
+                            <div
+                              className="bg-[#047857] h-full transition-all duration-300"
+                              style={{ width: `${correctPct}%` }}
+                            />
+                            <div
+                              className="bg-[#B91C1C] h-full transition-all duration-300"
+                              style={{ width: `${wrongPct}%` }}
+                            />
+                          </div>
+
+                          <div className="pt-0.5 flex items-center justify-between text-sm font-semibold text-[#1E40AF]">
+                            <span>Mở thư mục</span>
+                            <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-1" />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : (
+              <section className="space-y-5">
+                {/* Inside Folder Header */}
+                <div className="bg-white border border-[#E2E8F0] rounded-xl p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFolder(null)}
+                      className="self-start min-h-[44px] -ml-2 px-2.5 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-600 hover:text-[#1E40AF] transition-colors duration-150 active:scale-[0.98] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      <span>Quay lại danh sách thư mục</span>
+                    </button>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!activeFolderMetric.isUncategorized && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingFolder(activeFolderMetric.folderTitle);
+                              setRenameFolderInput(activeFolderMetric.folderTitle);
+                              setRenameFolderError('');
+                            }}
+                            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Đổi tên</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingFolder(activeFolderMetric.folderTitle)}
+                            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-[#FECACA] bg-white hover:bg-[#FEF2F2] text-[#B91C1C] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Xóa thư mục</span>
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTopicJsonInput('');
+                          setTopicFolderInput(
+                            activeFolderMetric.isUncategorized ? '' : activeFolderMetric.folderTitle
+                          );
+                          setTopicImportMessage('');
+                          setShowTopicModal(true);
+                        }}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-xs sm:text-sm font-semibold transition-all duration-150 active:scale-[0.98] min-h-[40px]"
+                      >
+                        <Upload className="w-4 h-4" />
+                        <span>+ Nạp chuyên đề JSON</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pt-2 border-t border-[#E2E8F0]">
+                    <div className="flex items-start gap-3">
+                      <span
+                        className={`w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 border ${
+                          activeFolderMetric.isUncategorized
+                            ? 'bg-slate-50 border-[#E2E8F0] text-slate-600'
+                            : 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1E40AF]'
+                        }`}
+                      >
+                        <FolderOpen className="w-5 h-5" />
+                      </span>
+                      <div>
+                        <h2 className="text-xl font-bold text-slate-900 leading-snug">
+                          {activeFolderMetric.folderTitle}
+                        </h2>
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-slate-500 mt-1">
+                          <span>{activeFolderMetric.topicCount} bộ đề</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{activeFolderMetric.totalQuestions} câu hỏi</span>
+                          <span aria-hidden="true">·</span>
                           <span
-                            className={`font-mono tabular-nums font-semibold ${
-                              metric.reviewPriorityPercent > 0 ? 'text-[#B91C1C]' : 'text-[#047857]'
+                            className={`font-semibold ${
+                              activeFolderMetric.reviewPriorityPercent > 30
+                                ? 'text-[#B91C1C]'
+                                : activeFolderMetric.reviewPriorityPercent >= 10
+                                ? 'text-[#D97706]'
+                                : 'text-[#047857]'
                             }`}
                           >
-                            Cần ôn {metric.reviewPriorityPercent}%
+                            Cần ôn {activeFolderMetric.reviewPriorityPercent}%
                           </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {metric.totalQuestions} câu hỏi
-                          </span>
-                        </div>
-
-                        <h3 className="text-base font-bold text-slate-900 group-hover:text-[#1E40AF] transition-colors leading-snug mb-2">
-                          {topic.topicTitle}
-                        </h3>
-
-
-                      </div>
-
-                      <div className="w-full space-y-3 pt-4 border-t border-[#E2E8F0]">
-                        <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-600">
-                          <span>
-                            Đã làm {metric.answeredCount}/{metric.totalQuestions}
-                          </span>
-                          <span>
-                            <span className="text-[#047857] font-semibold">{metric.correctCount} đúng</span>
-                            <span className="mx-1.5 text-slate-300">/</span>
-                            <span className="text-[#B91C1C] font-semibold">{metric.wrongCount} sai</span>
-                          </span>
-                        </div>
-
-                        <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden flex">
-                          <div
-                            className="bg-[#047857] h-full transition-all duration-300"
-                            style={{ width: `${correctPct}%` }}
-                          />
-                          <div
-                            className="bg-[#B91C1C] h-full transition-all duration-300"
-                            style={{ width: `${wrongPct}%` }}
-                          />
-                        </div>
-
-                        <div className="pt-1 flex items-center justify-between text-sm font-semibold text-[#1E40AF]">
-                          <span>Mở bài luyện tập</span>
-                          <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-1" />
                         </div>
                       </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={activeFolderMetric.wrongCount === 0}
+                      onClick={() => startFolderWrongReview(activeFolderMetric)}
+                      className={`min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold transition-all duration-150 inline-flex items-center justify-center gap-2 shrink-0 ${
+                        activeFolderMetric.wrongCount > 0
+                          ? 'bg-[#B91C1C] hover:bg-[#991B1B] text-white shadow-sm active:scale-[0.98] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B91C1C] focus-visible:ring-offset-2'
+                          : 'bg-slate-100 text-slate-400 border border-[#E2E8F0] cursor-not-allowed'
+                      }`}
+                    >
+                      <RotateCcw className="w-4 h-4 shrink-0" />
+                      <span>
+                        Ôn toàn bộ câu sai của thư mục này ({activeFolderMetric.wrongCount} câu)
+                      </span>
                     </button>
-                  );
-                })}
-              </div>
-            </section>
+                  </div>
+                </div>
+
+                {/* Child TopicPack Grid or Empty State */}
+                {activeFolderMetric.topics.length === 0 ? (
+                  <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-3">
+                    <p className="text-sm font-medium text-slate-600">
+                      Thư mục này chưa có bài tập nào.
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Bấm nút nạp chuyên đề JSON hoặc chuyển bài tập từ thư mục khác vào đây.
+                    </p>
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTopicJsonInput('');
+                          setTopicFolderInput(
+                            activeFolderMetric.isUncategorized ? '' : activeFolderMetric.folderTitle
+                          );
+                          setTopicImportMessage('');
+                          setShowTopicModal(true);
+                        }}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold min-h-[44px]"
+                      >
+                        <Upload className="w-4 h-4" />
+                        <span>+ Nạp chuyên đề JSON vào đây</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                    {activeFolderMetric.topics.map((metric) => {
+                      const topic = topics.find((t) => t.topicId === metric.topicId);
+                      if (!topic) return null;
+                      const correctPct =
+                        metric.totalQuestions > 0 ? (metric.correctCount / metric.totalQuestions) * 100 : 0;
+                      const wrongPct =
+                        metric.totalQuestions > 0 ? (metric.wrongCount / metric.totalQuestions) * 100 : 0;
+
+                      return (
+                        <div
+                          key={topic.topicId}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => startTopicPractice(topic)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              startTopicPractice(topic);
+                            }
+                          }}
+                          className="text-left bg-white border border-[#E2E8F0] hover:border-[#1E40AF] rounded-xl p-5 transition-all duration-150 flex flex-col justify-between group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2"
+                        >
+                          <div className="w-full">
+                            {/* Top Row: Meta + 3 Action Buttons (Chuyển thư mục, Đổi tên, Xóa) */}
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                              <div className="flex items-center gap-1.5 text-xs text-slate-500 min-w-0">
+                                <span
+                                  className={`font-mono tabular-nums font-semibold whitespace-nowrap ${
+                                    metric.reviewPriorityPercent > 30
+                                      ? 'text-[#B91C1C]'
+                                      : metric.reviewPriorityPercent >= 10
+                                      ? 'text-[#D97706]'
+                                      : 'text-[#047857]'
+                                  }`}
+                                >
+                                  Cần ôn {metric.reviewPriorityPercent}%
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums whitespace-nowrap">
+                                  {metric.totalQuestions} câu
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  title="Chuyển thư mục"
+                                  aria-label={`Chuyển thư mục bài ${topic.topicTitle}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setMovingTopic(topic);
+                                    setMoveFolderInput(topic.folderTitle ?? '');
+                                  }}
+                                  className="min-h-[40px] px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#EFF6FF] hover:border-[#BFDBFE] hover:text-[#1E40AF] text-slate-600 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                                >
+                                  <FolderInput className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Chuyển thư mục</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Đổi tên bài tập"
+                                  aria-label={`Đổi tên bài ${topic.topicTitle}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setRenamingTopic(topic);
+                                    setRenameTopicInput(topic.topicTitle);
+                                    setRenameTopicError('');
+                                  }}
+                                  className="min-w-[40px] min-h-[40px] w-10 h-10 inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-500 hover:text-[#1E40AF] hover:bg-[#EFF6FF] hover:border-[#BFDBFE] transition-colors"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Xóa bài tập"
+                                  aria-label={`Xóa bài ${topic.topicTitle}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDeletingTopic(topic);
+                                  }}
+                                  className="min-w-[40px] min-h-[40px] w-10 h-10 inline-flex items-center justify-center rounded-lg border border-[#FECACA] bg-white text-[#B91C1C] hover:bg-[#FEF2F2] transition-colors"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <h3 className="text-base font-bold text-slate-900 group-hover:text-[#1E40AF] transition-colors leading-snug mb-2">
+                              {topic.topicTitle}
+                            </h3>
+                          </div>
+
+                          <div className="w-full space-y-3 pt-4 border-t border-[#E2E8F0]">
+                            <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-600">
+                              <span>
+                                Đã làm {metric.answeredCount}/{metric.totalQuestions}
+                              </span>
+                              <span>
+                                <span className="text-[#047857] font-semibold">{metric.correctCount} đúng</span>
+                                <span className="mx-1.5 text-slate-300">/</span>
+                                <span className="text-[#B91C1C] font-semibold">{metric.wrongCount} sai</span>
+                              </span>
+                            </div>
+
+                            <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden flex">
+                              <div
+                                className="bg-[#047857] h-full transition-all duration-300"
+                                style={{ width: `${correctPct}%` }}
+                              />
+                              <div
+                                className="bg-[#B91C1C] h-full transition-all duration-300"
+                                style={{ width: `${wrongPct}%` }}
+                              />
+                            </div>
+
+                            <div className="pt-1 flex items-center justify-between text-sm font-semibold text-[#1E40AF]">
+                              <span>Mở bài luyện tập</span>
+                              <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-1" />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
           </div>
         )}
 
@@ -1272,12 +1884,79 @@ export default function App() {
         )}
 
         {activeTab === 'backup' && (
-          <div className="max-w-2xl mx-auto space-y-6">
+          <div className="max-w-2xl mx-auto space-y-8">
             <div className="border-b border-[#E2E8F0] pb-5">
               <h1 className="text-2xl font-bold text-slate-900">Sao lưu & Phục hồi dữ liệu</h1>
               <p className="text-sm text-slate-600 mt-1">
-                Xuất toàn bộ chuyên đề và lịch sử điểm yếu sang tệp JSON hoặc khôi phục lại trên thiết bị khác.
+                Xuất toàn bộ chuyên đề và lịch sử điểm yếu sang tệp JSON, khôi phục từ bản sao lưu hoặc nạp chuyên đề mới.
               </p>
+            </div>
+
+            {/* Thẻ riêng: Nạp chuyên đề mới (TopicPack) */}
+            <div className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-5">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-slate-900">Nạp chuyên đề mới (TopicPack)</h2>
+                <p className="text-sm text-slate-600">
+                  Thêm một chuyên đề mới (cấu trúc <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">{'{ topicId, topicTitle, questions: [...] }'}</code>) vào IndexedDB mà không ghi đè dữ liệu cũ.
+                </p>
+              </div>
+
+              <input
+                type="file"
+                accept=".json"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  try {
+                    const text = await file.text();
+                    await importTopicPack(text);
+                    setBackupTopicMessage('Nạp chuyên đề thành công!');
+                    await loadData();
+                  } catch (err: unknown) {
+                    const message = err instanceof Error ? err.message : 'Tệp không hợp lệ.';
+                    setBackupTopicMessage(`Nạp thất bại: ${message}`);
+                  }
+                }}
+                className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
+              />
+
+              <textarea
+                rows={4}
+                placeholder="Hoặc dán nội dung JSON của TopicPack vào đây..."
+                value={backupTopicJsonInput}
+                onChange={(e) => setBackupTopicJsonInput(e.target.value)}
+                className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+              />
+
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!backupTopicJsonInput.trim()) return;
+                  try {
+                    await importTopicPack(backupTopicJsonInput);
+                    setBackupTopicMessage('Nạp chuyên đề thành công!');
+                    setBackupTopicJsonInput('');
+                    await loadData();
+                  } catch (err: unknown) {
+                    const message = err instanceof Error ? err.message : 'Định dạng JSON không hợp lệ.';
+                    setBackupTopicMessage(`Nạp thất bại: ${message}`);
+                  }
+                }}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+              >
+                <Upload className="w-4 h-4" />
+                <span>Nạp chuyên đề</span>
+              </button>
+
+              {backupTopicMessage && (
+                <p
+                  className={`text-sm font-medium ${
+                    backupTopicMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
+                  }`}
+                >
+                  {backupTopicMessage}
+                </p>
+              )}
             </div>
 
             <div className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-6">
@@ -1452,6 +2131,548 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Modal Nạp chuyên đề mới */}
+      {showTopicModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-xl w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between pb-4 border-b border-[#E2E8F0]">
+              <h2 className="text-lg font-bold text-slate-900">Nạp chuyên đề mới (TopicPack)</h2>
+              <button
+                type="button"
+                aria-label="Đóng hộp thoại nạp chuyên đề"
+                onClick={() => setShowTopicModal(false)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              <p className="text-sm text-slate-600">
+                Chọn tệp <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">.json</code> hoặc dán trực tiếp chuỗi JSON của một chuyên đề <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">{'{ topicId, topicTitle, questions: [...] }'}</code>. Chuyên đề mới sẽ được lưu nối tiếp mà không ghi đè các bộ đề cũ.
+              </p>
+
+              {/* Folder selector/input */}
+              <div className="space-y-1.5">
+                <label htmlFor="import-folder-input" className="block text-sm font-semibold text-slate-800">
+                  Thư mục (Tùy chọn)
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="import-folder-input"
+                    type="text"
+                    list="import-folder-datalist"
+                    placeholder="Chọn hoặc gõ tên thư mục mới..."
+                    value={topicFolderInput}
+                    onChange={(e) => setTopicFolderInput(e.target.value)}
+                    className="flex-1 min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                  />
+                  <datalist id="import-folder-datalist">
+                    {existingFolderNames.map((name) => (
+                      <option key={name} value={name} />
+                    ))}
+                  </datalist>
+                  {existingFolderNames.length > 0 && (
+                    <select
+                      aria-label="Chọn nhanh thư mục có sẵn"
+                      value={existingFolderNames.includes(topicFolderInput) ? topicFolderInput : ''}
+                      onChange={(e) => setTopicFolderInput(e.target.value)}
+                      className="min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-700 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20 sm:max-w-[200px]"
+                    >
+                      <option value="">-- Chọn sẵn --</option>
+                      {existingFolderNames.map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500">
+                  Nếu để trống, ứng dụng sẽ tự đọc <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">folderTitle</code> có sẵn trong file JSON hoặc đưa vào nhóm &quot;Chưa phân loại&quot;.
+                </p>
+              </div>
+
+              <input
+                type="file"
+                accept=".json"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  try {
+                    const text = await file.text();
+                    await importTopicPack(text, topicFolderInput.trim() || undefined);
+                    setTopicImportMessage('Nạp chuyên đề thành công!');
+                    await loadData();
+                    setTimeout(() => {
+                      setShowTopicModal(false);
+                    }, 1200);
+                  } catch (err: unknown) {
+                    const message = err instanceof Error ? err.message : 'Tệp JSON không hợp lệ.';
+                    setTopicImportMessage(`Nạp thất bại: ${message}`);
+                  }
+                }}
+                className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
+              />
+
+              <textarea
+                rows={6}
+                placeholder="Hoặc dán nội dung JSON chuyên đề vào đây..."
+                value={topicJsonInput}
+                onChange={(e) => setTopicJsonInput(e.target.value)}
+                className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+              />
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowTopicModal(false)}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+                >
+                  Đóng
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!topicJsonInput.trim()) return;
+                    try {
+                      await importTopicPack(topicJsonInput, topicFolderInput.trim() || undefined);
+                      setTopicImportMessage('Nạp chuyên đề thành công!');
+                      setTopicJsonInput('');
+                      setTopicFolderInput('');
+                      await loadData();
+                      setTimeout(() => {
+                        setShowTopicModal(false);
+                      }, 1200);
+                    } catch (err: unknown) {
+                      const message = err instanceof Error ? err.message : 'Định dạng JSON không hợp lệ.';
+                      setTopicImportMessage(`Nạp thất bại: ${message}`);
+                    }
+                  }}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+                >
+                  Nạp chuyên đề
+                </button>
+              </div>
+
+              {topicImportMessage && (
+                <p
+                  className={`text-sm font-medium ${
+                    topicImportMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
+                  }`}
+                >
+                  {topicImportMessage}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Đổi tên thư mục */}
+      {renamingFolder && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <h2 className="text-lg font-bold text-slate-900">Đổi tên thư mục</h2>
+              <button
+                type="button"
+                aria-label="Đóng hộp thoại đổi tên"
+                onClick={() => {
+                  setRenamingFolder(null);
+                  setRenameFolderError('');
+                }}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <label htmlFor="rename-folder-input" className="block text-sm font-semibold text-slate-800">
+                Tên thư mục mới
+              </label>
+              <input
+                id="rename-folder-input"
+                type="text"
+                autoFocus
+                value={renameFolderInput}
+                onChange={(e) => {
+                  setRenameFolderInput(e.target.value);
+                  setRenameFolderError('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleRenameFolderSubmit();
+                  }
+                }}
+                className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm text-slate-900 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+              />
+              {renameFolderError && (
+                <p className="text-xs font-medium text-[#B91C1C]">{renameFolderError}</p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRenamingFolder(null);
+                  setRenameFolderError('');
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRenameFolderSubmit()}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+              >
+                Lưu tên mới
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Xác nhận xóa thư mục */}
+      {deletingFolder && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <h2 className="text-lg font-bold text-slate-900">Xác nhận xóa thư mục</h2>
+              <button
+                type="button"
+                aria-label="Đóng hộp thoại xác nhận xóa"
+                onClick={() => setDeletingFolder(null)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <p className="text-sm text-slate-800">
+                Bạn có chắc muốn xóa thư mục{' '}
+                <span className="font-bold text-slate-900">&quot;{deletingFolder}&quot;</span>?
+              </p>
+              <div className="p-3.5 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-sm text-slate-700 leading-relaxed">
+                Chỉ xóa vỏ thư mục, các bài tập và lịch sử điểm bên trong sẽ được chuyển về mục Chưa phân loại
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeletingFolder(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteFolder()}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-sm font-semibold transition-all"
+              >
+                Xóa thư mục
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Chuyển thư mục cho TopicPack */}
+      {movingTopic && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <h2 className="text-lg font-bold text-slate-900">Chuyển thư mục</h2>
+              <button
+                type="button"
+                aria-label="Đóng hộp thoại chuyển thư mục"
+                onClick={() => setMovingTopic(null)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              <div className="text-sm text-slate-600">
+                Bộ đề: <span className="font-semibold text-slate-900">{movingTopic.topicTitle}</span>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="move-folder-input" className="block text-sm font-semibold text-slate-800">
+                  Tên thư mục đích
+                </label>
+                <input
+                  id="move-folder-input"
+                  type="text"
+                  autoFocus
+                  list="move-folder-datalist"
+                  placeholder="Chọn thư mục có sẵn hoặc gõ tên thư mục mới..."
+                  value={moveFolderInput}
+                  onChange={(e) => setMoveFolderInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleMoveTopicSubmit();
+                    }
+                  }}
+                  className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                />
+                <datalist id="move-folder-datalist">
+                  {existingFolderNames.map((name) => (
+                    <option key={name} value={name} />
+                  ))}
+                </datalist>
+                <p className="text-xs text-slate-500">
+                  Để trống để chuyển bộ đề về nhóm &quot;Chưa phân loại&quot;.
+                </p>
+              </div>
+
+              {/* Quick select list of existing folders */}
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-slate-600">Chọn nhanh:</p>
+                <div className="flex flex-wrap gap-2 max-h-36 overflow-y-auto">
+                  <button
+                    type="button"
+                    onClick={() => setMoveFolderInput('')}
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                      moveFolderInput.trim() === ''
+                        ? 'bg-[#EFF6FF] border-[#1E40AF] text-[#1E40AF] font-semibold'
+                        : 'bg-[#F8FAFC] border-[#E2E8F0] text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Chưa phân loại
+                  </button>
+                  {existingFolderNames.map((name) => (
+                    <button
+                      type="button"
+                      key={name}
+                      onClick={() => setMoveFolderInput(name)}
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                        moveFolderInput.trim() === name
+                          ? 'bg-[#EFF6FF] border-[#1E40AF] text-[#1E40AF] font-semibold'
+                          : 'bg-[#F8FAFC] border-[#E2E8F0] text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => setMovingTopic(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleMoveTopicSubmit()}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+              >
+                Lưu thay đổi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Tạo thư mục mới */}
+      {showCreateFolderModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <h2 className="text-lg font-bold text-slate-900">Tạo thư mục mới</h2>
+              <button
+                type="button"
+                aria-label="Đóng hộp thoại tạo thư mục"
+                onClick={() => {
+                  setShowCreateFolderModal(false);
+                  setCreateFolderError('');
+                }}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <label htmlFor="create-folder-input" className="block text-sm font-semibold text-slate-800">
+                Tên thư mục
+              </label>
+              <input
+                id="create-folder-input"
+                type="text"
+                autoFocus
+                placeholder="VD: Chuyên đề 1 — Thì của động từ"
+                value={createFolderInput}
+                onChange={(e) => {
+                  setCreateFolderInput(e.target.value);
+                  setCreateFolderError('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    handleCreateFolderSubmit();
+                  }
+                }}
+                className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+              />
+              {createFolderError && (
+                <p className="text-xs font-medium text-[#B91C1C]">{createFolderError}</p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCreateFolderModal(false);
+                  setCreateFolderError('');
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={handleCreateFolderSubmit}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+              >
+                Tạo thư mục
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Đổi tên bài tập con */}
+      {renamingTopic && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <h2 className="text-lg font-bold text-slate-900">Đổi tên bài tập</h2>
+              <button
+                type="button"
+                aria-label="Đóng hộp thoại đổi tên bài tập"
+                onClick={() => {
+                  setRenamingTopic(null);
+                  setRenameTopicError('');
+                }}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <label htmlFor="rename-topic-input" className="block text-sm font-semibold text-slate-800">
+                Tên bài tập mới
+              </label>
+              <input
+                id="rename-topic-input"
+                type="text"
+                autoFocus
+                value={renameTopicInput}
+                onChange={(e) => {
+                  setRenameTopicInput(e.target.value);
+                  setRenameTopicError('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleRenameTopicSubmit();
+                  }
+                }}
+                className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm text-slate-900 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+              />
+              {renameTopicError && (
+                <p className="text-xs font-medium text-[#B91C1C]">{renameTopicError}</p>
+              )}
+              <p className="text-xs text-slate-500">
+                Toàn bộ câu hỏi và lịch sử điểm của bài tập này sẽ được giữ nguyên.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRenamingTopic(null);
+                  setRenameTopicError('');
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRenameTopicSubmit()}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+              >
+                Lưu tên mới
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Xác nhận xóa bài tập con */}
+      {deletingTopic && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
+              <h2 className="text-lg font-bold text-slate-900">Xác nhận xóa bài tập</h2>
+              <button
+                type="button"
+                aria-label="Đóng hộp thoại xác nhận xóa bài tập"
+                onClick={() => setDeletingTopic(null)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <p className="text-sm text-slate-800">
+                Bạn có chắc muốn xóa vĩnh viễn bài tập{' '}
+                <span className="font-bold text-slate-900">&quot;{deletingTopic.topicTitle}&quot;</span>?
+              </p>
+              <div className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#991B1B] leading-relaxed">
+                Hành động này sẽ xóa vĩnh viễn bộ đề gồm {deletingTopic.questions.length} câu hỏi cùng toàn bộ lịch sử điểm làm bài liên quan và không thể hoàn tác.
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeletingTopic(null)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteTopic()}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-sm font-semibold transition-all"
+              >
+                Xóa vĩnh viễn
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <footer className="border-t border-[#E2E8F0] bg-white py-5 text-center text-xs text-slate-500 mt-12">
         <p>GrammarMaster MLH · Luyện Ngữ Pháp Tiếng Anh (Mai Lan Hương – Nguyễn Thanh Loan)</p>

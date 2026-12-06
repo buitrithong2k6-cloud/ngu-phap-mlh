@@ -27,6 +27,7 @@ export interface TopicPack {
   topicId: string;
   topicTitle: string;
   description?: string;
+  folderTitle?: string;
   questions: GrammarQuestion[];
   importedAt: number;
 }
@@ -50,6 +51,18 @@ export interface TopicMetric {
   correctCount: number;
   wrongCount: number;
   reviewPriorityPercent: number;
+}
+
+export interface FolderMetric {
+  folderTitle: string;
+  isUncategorized: boolean;
+  topicCount: number;
+  totalQuestions: number;
+  answeredCount: number;
+  correctCount: number;
+  wrongCount: number;
+  reviewPriorityPercent: number;
+  topics: TopicMetric[];
 }
 
 export interface AppBackupPayload {

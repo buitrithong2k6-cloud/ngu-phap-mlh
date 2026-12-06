@@ -1,6 +1,7 @@
 import type {
   AppBackupPayload,
   AttemptStatus,
+  FolderMetric,
   GrammarQuestion,
   QuestionAttempt,
   QuestionType,
@@ -82,7 +83,7 @@ function validateQuestion(raw: unknown): raw is GrammarQuestion {
   return true;
 }
 
-function parseTopicPack(raw: unknown): TopicPack {
+function parseTopicPack(raw: unknown, overrideFolderTitle?: string): TopicPack {
   if (!isRecord(raw)) {
     throw new Error('Dữ liệu chuyên đề không hợp lệ (không phải đối tượng JSON).');
   }
@@ -95,6 +96,9 @@ function parseTopicPack(raw: unknown): TopicPack {
   if (raw.description !== undefined && typeof raw.description !== 'string') {
     throw new Error('Trường description phải là chuỗi ký tự.');
   }
+  if (raw.folderTitle !== undefined && typeof raw.folderTitle !== 'string') {
+    throw new Error('Trường folderTitle phải là chuỗi ký tự.');
+  }
   if (!Array.isArray(raw.questions) || raw.questions.length === 0) {
     throw new Error('Chuyên đề phải có ít nhất 1 câu hỏi hợp lệ.');
   }
@@ -105,10 +109,18 @@ function parseTopicPack(raw: unknown): TopicPack {
     }
   }
 
+  let folderTitle: string | undefined = undefined;
+  if (typeof overrideFolderTitle === 'string' && overrideFolderTitle.trim().length > 0) {
+    folderTitle = overrideFolderTitle.trim();
+  } else if (typeof raw.folderTitle === 'string' && raw.folderTitle.trim().length > 0) {
+    folderTitle = raw.folderTitle.trim();
+  }
+
   return {
     topicId: raw.topicId.trim(),
     topicTitle: raw.topicTitle.trim(),
     description: typeof raw.description === 'string' ? raw.description : undefined,
+    folderTitle,
     questions: raw.questions as GrammarQuestion[],
     importedAt: typeof raw.importedAt === 'number' ? raw.importedAt : Date.now(),
   };
@@ -211,8 +223,19 @@ function isSampleSeeded(): boolean {
   }
 }
 
-export async function importTopicPack(rawJson: unknown): Promise<TopicPack> {
-  const pack = parseTopicPack(rawJson);
+export async function importTopicPack(
+  rawJson: unknown,
+  overrideFolderTitle?: string
+): Promise<TopicPack> {
+  const parsedUnknown: unknown =
+    typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+
+  if (isRecord(parsedUnknown) && parsedUnknown.version === 1 && Array.isArray(parsedUnknown.topicPacks)) {
+    await importFullBackup(parsedUnknown);
+    return parseTopicPack(parsedUnknown.topicPacks[0] ?? samplePack, overrideFolderTitle);
+  }
+
+  const pack = parseTopicPack(parsedUnknown, overrideFolderTitle);
   const db = await getDB();
 
   await new Promise<void>((resolve, reject) => {
@@ -225,6 +248,188 @@ export async function importTopicPack(rawJson: unknown): Promise<TopicPack> {
 
   markSampleSeeded();
   return pack;
+}
+
+export function getCustomFolders(): string[] {
+  try {
+    const raw = localStorage.getItem('grammar_master_custom_folders');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((s) => s.trim());
+    }
+  } catch {
+    // safe fallback for Safari private mode / storage restrictions
+  }
+  return [];
+}
+
+export function saveCustomFolders(folders: string[]): void {
+  try {
+    const cleaned = Array.from(
+      new Set(
+        folders
+          .map((f) => (typeof f === 'string' ? f.trim() : ''))
+          .filter((f) => f.length > 0 && f.toLowerCase() !== 'chưa phân loại')
+      )
+    );
+    localStorage.setItem('grammar_master_custom_folders', JSON.stringify(cleaned));
+  } catch {
+    // safe fallback
+  }
+}
+
+export function createFolder(folderTitle: string): void {
+  if (typeof folderTitle !== 'string') return;
+  const trimmed = folderTitle.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'chưa phân loại') return;
+
+  const current = getCustomFolders();
+  const exists = current.some((f) => f.toLowerCase() === trimmed.toLowerCase());
+  if (!exists) {
+    current.push(trimmed);
+    saveCustomFolders(current);
+  }
+}
+
+export async function updateTopicFolder(
+  topicId: string,
+  newFolderTitle?: string
+): Promise<void> {
+  const db = await getDB();
+  const trimmedFolder =
+    typeof newFolderTitle === 'string' && newFolderTitle.trim().length > 0
+      ? newFolderTitle.trim()
+      : undefined;
+
+  if (trimmedFolder) {
+    createFolder(trimmedFolder);
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(TOPIC_PACKS_STORE, 'readwrite');
+    const store = tx.objectStore(TOPIC_PACKS_STORE);
+    const req = store.get(topicId);
+
+    req.onsuccess = () => {
+      const pack = req.result as TopicPack | undefined;
+      if (!pack) {
+        reject(new Error(`Không tìm thấy bộ đề với ID ${topicId}`));
+        return;
+      }
+      pack.folderTitle = trimmedFolder;
+      store.put(pack);
+    };
+    req.onerror = () =>
+      reject(req.error ?? new Error('Lỗi đọc bộ đề để cập nhật thư mục.'));
+    tx.oncomplete = () => resolve();
+    tx.onerror = (e) =>
+      reject(
+        (e.target as IDBRequest).error ??
+          tx.error ??
+          new Error('Lỗi cập nhật thư mục bộ đề.')
+      );
+  });
+}
+
+export async function renameFolder(
+  oldTitle: string,
+  newTitle: string
+): Promise<void> {
+  const db = await getDB();
+  const trimmedOld = typeof oldTitle === 'string' ? oldTitle.trim() : '';
+  const trimmedNew =
+    typeof newTitle === 'string' && newTitle.trim().length > 0
+      ? newTitle.trim()
+      : undefined;
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(TOPIC_PACKS_STORE, 'readwrite');
+    const store = tx.objectStore(TOPIC_PACKS_STORE);
+    const req = store.getAll();
+
+    req.onsuccess = () => {
+      const packs = (req.result as TopicPack[]) || [];
+      for (const pack of packs) {
+        if (pack.folderTitle?.trim().toLowerCase() === trimmedOld.toLowerCase()) {
+          pack.folderTitle = trimmedNew;
+          store.put(pack);
+        }
+      }
+    };
+    req.onerror = () =>
+      reject(req.error ?? new Error('Lỗi đọc bộ đề khi đổi tên thư mục.'));
+    tx.oncomplete = () => resolve();
+    tx.onerror = (e) =>
+      reject(
+        (e.target as IDBRequest).error ??
+          tx.error ??
+          new Error('Lỗi đổi tên thư mục.')
+      );
+  });
+
+  try {
+    const customFolders = getCustomFolders();
+    const updated = customFolders
+      .map((f) => {
+        if (f.toLowerCase() === trimmedOld.toLowerCase()) {
+          return trimmedNew && trimmedNew.toLowerCase() !== 'chưa phân loại' ? trimmedNew : null;
+        }
+        return f;
+      })
+      .filter((f): f is string => f !== null);
+
+    if (trimmedNew && trimmedNew.toLowerCase() !== 'chưa phân loại') {
+      if (!updated.some((f) => f.toLowerCase() === trimmedNew.toLowerCase())) {
+        updated.push(trimmedNew);
+      }
+    }
+    saveCustomFolders(updated);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function deleteFolder(folderTitle: string): Promise<void> {
+  const db = await getDB();
+  const trimmedTarget = typeof folderTitle === 'string' ? folderTitle.trim() : '';
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(TOPIC_PACKS_STORE, 'readwrite');
+    const store = tx.objectStore(TOPIC_PACKS_STORE);
+    const req = store.getAll();
+
+    req.onsuccess = () => {
+      const packs = (req.result as TopicPack[]) || [];
+      for (const pack of packs) {
+        if (pack.folderTitle?.trim().toLowerCase() === trimmedTarget.toLowerCase()) {
+          pack.folderTitle = undefined;
+          store.put(pack);
+        }
+      }
+    };
+    req.onerror = () =>
+      reject(req.error ?? new Error('Lỗi đọc bộ đề khi xóa thư mục.'));
+    tx.oncomplete = () => resolve();
+    tx.onerror = (e) =>
+      reject(
+        (e.target as IDBRequest).error ??
+          tx.error ??
+          new Error('Lỗi xóa thư mục.')
+      );
+  });
+
+  try {
+    const customFolders = getCustomFolders();
+    const filtered = customFolders.filter(
+      (f) => f.toLowerCase() !== trimmedTarget.toLowerCase()
+    );
+    saveCustomFolders(filtered);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export async function getAllTopicPacks(): Promise<TopicPack[]> {
@@ -244,6 +449,42 @@ export async function getAllTopicPacks(): Promise<TopicPack[]> {
   }
 
   return existingPacks.sort((a, b) => a.importedAt - b.importedAt);
+}
+
+export async function renameTopicPack(
+  topicId: string,
+  newTitle: string
+): Promise<void> {
+  const db = await getDB();
+  const trimmedTitle = typeof newTitle === 'string' ? newTitle.trim() : '';
+  if (!trimmedTitle) {
+    throw new Error('Tên bài tập không được để trống.');
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(TOPIC_PACKS_STORE, 'readwrite');
+    const store = tx.objectStore(TOPIC_PACKS_STORE);
+    const req = store.get(topicId);
+
+    req.onsuccess = () => {
+      const pack = req.result as TopicPack | undefined;
+      if (!pack) {
+        reject(new Error(`Không tìm thấy bộ đề với ID ${topicId}`));
+        return;
+      }
+      pack.topicTitle = trimmedTitle;
+      store.put(pack);
+    };
+    req.onerror = () =>
+      reject(req.error ?? new Error('Lỗi đọc bộ đề để đổi tên.'));
+    tx.oncomplete = () => resolve();
+    tx.onerror = (e) =>
+      reject(
+        (e.target as IDBRequest).error ??
+          tx.error ??
+          new Error('Lỗi đổi tên bài tập.')
+      );
+  });
 }
 
 export async function deleteTopicPack(topicId: string): Promise<void> {
@@ -354,6 +595,94 @@ export function computeTopicMetrics(
   return metrics.sort((a, b) => b.reviewPriorityPercent - a.reviewPriorityPercent);
 }
 
+export function computeFolderMetrics(
+  packs: TopicPack[],
+  attempts: QuestionAttempt[]
+): FolderMetric[] {
+  const topicMetrics = computeTopicMetrics(packs, attempts);
+  const metricMap = new Map<string, TopicMetric>();
+  for (const m of topicMetrics) {
+    metricMap.set(m.topicId, m);
+  }
+
+  const folderMap = new Map<
+    string,
+    { isUncategorized: boolean; topics: TopicMetric[] }
+  >();
+
+  const customFolders = getCustomFolders();
+  for (const cf of customFolders) {
+    const trimmedCF = cf.trim();
+    if (trimmedCF && trimmedCF.toLowerCase() !== 'chưa phân loại') {
+      folderMap.set(trimmedCF, { isUncategorized: false, topics: [] });
+    }
+  }
+
+  for (const pack of packs) {
+    const rawFolder = pack.folderTitle;
+    const hasFolder = typeof rawFolder === 'string' && rawFolder.trim().length > 0;
+    const folderTitle = hasFolder ? rawFolder.trim() : 'Chưa phân loại';
+    const isUncategorized = !hasFolder;
+
+    if (!folderMap.has(folderTitle)) {
+      folderMap.set(folderTitle, { isUncategorized, topics: [] });
+    }
+
+    const metric = metricMap.get(pack.topicId);
+    if (metric) {
+      folderMap.get(folderTitle)!.topics.push(metric);
+    }
+  }
+
+  const uncatData = folderMap.get('Chưa phân loại');
+  if (uncatData && uncatData.topics.length === 0) {
+    folderMap.delete('Chưa phân loại');
+  }
+
+  const folderMetrics: FolderMetric[] = [];
+
+  for (const [folderTitle, data] of folderMap.entries()) {
+    let totalQuestions = 0;
+    let answeredCount = 0;
+    let correctCount = 0;
+    let wrongCount = 0;
+
+    for (const t of data.topics) {
+      totalQuestions += t.totalQuestions;
+      answeredCount += t.answeredCount;
+      correctCount += t.correctCount;
+      wrongCount += t.wrongCount;
+    }
+
+    const reviewPriorityPercent =
+      answeredCount === 0 ? 0 : Math.round((wrongCount / answeredCount) * 100);
+
+    folderMetrics.push({
+      folderTitle,
+      isUncategorized: data.isUncategorized,
+      topicCount: data.topics.length,
+      totalQuestions,
+      answeredCount,
+      correctCount,
+      wrongCount,
+      reviewPriorityPercent,
+      topics: data.topics.sort(
+        (a, b) => b.reviewPriorityPercent - a.reviewPriorityPercent
+      ),
+    });
+  }
+
+  return folderMetrics.sort((a, b) => {
+    if (a.isUncategorized && !b.isUncategorized) return 1;
+    if (!a.isUncategorized && b.isUncategorized) return -1;
+
+    if (b.reviewPriorityPercent !== a.reviewPriorityPercent) {
+      return b.reviewPriorityPercent - a.reviewPriorityPercent;
+    }
+    return a.folderTitle.localeCompare(b.folderTitle, 'vi');
+  });
+}
+
 export async function exportFullBackup(): Promise<AppBackupPayload> {
   const [topicPacks, attempts] = await Promise.all([
     getAllTopicPacks(),
@@ -375,6 +704,12 @@ export async function importFullBackup(rawJson: unknown): Promise<void> {
   if (!isRecord(parsedUnknown)) {
     throw new Error('Dữ liệu sao lưu không hợp lệ.');
   }
+
+  if (typeof parsedUnknown.topicId === 'string' && Array.isArray(parsedUnknown.questions)) {
+    await importTopicPack(parsedUnknown);
+    return;
+  }
+
   if (parsedUnknown.version !== 1) {
     throw new Error('Phiên bản tệp sao lưu không được hỗ trợ.');
   }
