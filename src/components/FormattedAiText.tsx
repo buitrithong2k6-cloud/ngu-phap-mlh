@@ -88,8 +88,27 @@ function renderInlineFormatting(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
+function sanitizeLatexContent(raw: string): string {
+  return raw
+    .replace(/\\longrightarrow(?![a-zA-Z])/g, '→')
+    .replace(/\\rightarrow(?![a-zA-Z])/g, '→')
+    .replace(/\\to(?![a-zA-Z])/g, '→')
+    .replace(/\\Longrightarrow(?![a-zA-Z])/g, '⇒')
+    .replace(/\\Rightarrow(?![a-zA-Z])/g, '⇒')
+    .replace(/\\implies(?![a-zA-Z])/g, '⇒')
+    .replace(/\bV_\{ing\}/gi, 'V-ing')
+    .replace(/\bV_\{ed\}/gi, 'V-ed')
+    .replace(/\bV_ing\b/gi, 'V-ing')
+    .replace(/\bV_ed\b/gi, 'V-ed')
+    .replace(/\bV_\{([0-9]+)\}/g, 'V$1')
+    .replace(/\bV_([0-9]+)\b/g, 'V$1')
+    .replace(/\bV_\{([a-zA-Z-]+)\}/g, 'V-$1')
+    .replace(/\$\$/g, '')
+    .replace(/\$/g, '');
+}
+
 function parseBlocks(rawContent: string): TextBlock[] {
-  const normalized = rawContent.replace(/\r\n?/g, '\n');
+  const normalized = sanitizeLatexContent(rawContent).replace(/\r\n?/g, '\n');
   const rawLines = normalized.split('\n');
   const blocks: TextBlock[] = [];
 

@@ -21,6 +21,7 @@ export interface GrammarQuestion {
   blanks?: BlankSlot[];
   acceptedAnswers?: string[];
   explanation: string;
+  translation?: string;
 }
 
 export interface TopicPack {
@@ -79,4 +80,5 @@ export interface AppBackupPayload {
   attempts: QuestionAttempt[];
   bookmarks?: string[];
   sessionProgress?: SessionProgressMap;
+  translations?: Record<string, string>;
 }

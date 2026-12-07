@@ -1,4 +1,4 @@
-const CACHE_NAME = 'grammarmaster-mlh-v1';
+const CACHE_NAME = 'grammar-master-mlh-v3';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

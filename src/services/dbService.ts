@@ -19,6 +19,7 @@ const ATTEMPTS_STORE = 'attempts';
 const SEED_FLAG_KEY = 'grammarmaster_sample_seeded_v1';
 const SESSION_PROGRESS_KEY = 'grammar_master_session_progress';
 const BOOKMARKS_KEY = 'grammar_master_bookmarks';
+const TRANSLATIONS_KEY = 'grammar_master_translations';
 
 const VALID_QUESTION_TYPES: ReadonlySet<QuestionType> = new Set([
   'mcq',
@@ -49,6 +50,7 @@ function validateQuestion(raw: unknown): raw is GrammarQuestion {
   }
   if (typeof raw.prompt !== 'string' || raw.prompt.trim().length === 0) return false;
   if (typeof raw.explanation !== 'string') return false;
+  if (raw.translation !== undefined && typeof raw.translation !== 'string') return false;
 
   if (raw.type === 'mcq') {
     if (!Array.isArray(raw.options) || raw.options.length === 0) return false;
@@ -802,6 +804,138 @@ export async function resetTopicProgress(topicId: string): Promise<void> {
   });
 }
 
+export async function resetWrongAttemptsInTopic(topicId: string): Promise<void> {
+  if (typeof topicId !== 'string' || topicId.trim().length === 0) return;
+  const key = topicId.trim();
+
+  const db = await getDB();
+  const { pack, wrongQuestionIds } = await new Promise<{
+    pack: TopicPack | undefined;
+    wrongQuestionIds: Set<string>;
+  }>((resolve, reject) => {
+    const tx = db.transaction([TOPIC_PACKS_STORE, ATTEMPTS_STORE], 'readwrite');
+    const packStore = tx.objectStore(TOPIC_PACKS_STORE);
+    const attemptStore = tx.objectStore(ATTEMPTS_STORE);
+
+    let foundPack: TopicPack | undefined;
+    const deletedWrongIds = new Set<string>();
+
+    const packReq = packStore.get(key);
+    packReq.onsuccess = () => {
+      foundPack = packReq.result as TopicPack | undefined;
+    };
+    packReq.onerror = () =>
+      reject(packReq.error ?? new Error('Lỗi đọc thông tin chuyên đề khi đặt lại câu sai.'));
+
+    const topicIndex = attemptStore.index('topicId');
+    const cursorReq = topicIndex.openCursor(IDBKeyRange.only(key));
+
+    cursorReq.onsuccess = (event) => {
+      const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+      if (cursor) {
+        const attempt = cursor.value as QuestionAttempt;
+        if (attempt.topicId === key && attempt.status === 'wrong') {
+          deletedWrongIds.add(attempt.questionId);
+          cursor.delete();
+        }
+        cursor.continue();
+      }
+    };
+    cursorReq.onerror = () =>
+      reject(cursorReq.error ?? new Error('Lỗi xóa các câu làm sai của chuyên đề.'));
+
+    tx.oncomplete = () =>
+      resolve({ pack: foundPack, wrongQuestionIds: deletedWrongIds });
+    tx.onerror = () =>
+      reject(tx.error ?? new Error('Lỗi đặt lại các câu làm sai trong IndexedDB.'));
+  });
+
+  if (wrongQuestionIds.size === 0) {
+    return;
+  }
+
+  const current = getAllSessionProgress();
+  const existingProgress = current[key];
+  const nextDrafts: Record<string, string | string[]> = existingProgress
+    ? { ...existingProgress.drafts }
+    : {};
+
+  for (const qId of wrongQuestionIds) {
+    delete nextDrafts[qId];
+  }
+
+  let firstWrongIndex = 0;
+  if (pack && Array.isArray(pack.questions)) {
+    const idx = pack.questions.findIndex((q) => wrongQuestionIds.has(q.id));
+    if (idx >= 0) {
+      firstWrongIndex = idx;
+    } else if (existingProgress) {
+      firstWrongIndex = existingProgress.lastIndex;
+    }
+  }
+
+  current[key] = {
+    lastIndex: firstWrongIndex,
+    drafts: nextDrafts,
+  };
+  saveAllSessionProgress(current);
+}
+
+function sanitizeTranslationsMap(raw: unknown): Record<string, string> {
+  if (!isRecord(raw)) return {};
+  const map: Record<string, string> = {};
+  for (const [questionId, value] of Object.entries(raw)) {
+    if (typeof questionId !== 'string' || questionId.trim().length === 0) continue;
+    if (typeof value !== 'string' || value.trim().length === 0) continue;
+    map[questionId.trim()] = value.trim();
+  }
+  return map;
+}
+
+function getAllCachedTranslations(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(TRANSLATIONS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return sanitizeTranslationsMap(parsed);
+  } catch {
+    // Safe fallback for Safari private mode / storage restrictions
+    return {};
+  }
+}
+
+function saveAllCachedTranslations(translations: Record<string, string>): void {
+  try {
+    const cleaned = sanitizeTranslationsMap(translations);
+    localStorage.setItem(TRANSLATIONS_KEY, JSON.stringify(cleaned));
+  } catch {
+    // Safe fallback for Safari private mode / storage restrictions
+  }
+}
+
+export function getCachedTranslation(questionId: string): string | null {
+  if (typeof questionId !== 'string' || questionId.trim().length === 0) return null;
+  try {
+    const all = getAllCachedTranslations();
+    const translation = all[questionId.trim()];
+    return typeof translation === 'string' && translation.length > 0 ? translation : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedTranslation(questionId: string, translation: string): void {
+  if (typeof questionId !== 'string' || questionId.trim().length === 0) return;
+  if (typeof translation !== 'string' || translation.trim().length === 0) return;
+  try {
+    const all = getAllCachedTranslations();
+    all[questionId.trim()] = translation.trim();
+    saveAllCachedTranslations(all);
+  } catch {
+    // Safe fallback for Safari private mode / storage restrictions
+  }
+}
+
 function saveBookmarkedIds(ids: string[]): void {
   try {
     const cleaned = Array.from(
@@ -865,6 +999,7 @@ export async function exportFullBackup(): Promise<AppBackupPayload> {
     attempts,
     bookmarks: getBookmarkedIds(),
     sessionProgress: getAllSessionProgress(),
+    translations: getAllCachedTranslations(),
   };
 }
 
@@ -924,6 +1059,14 @@ export async function importFullBackup(rawJson: unknown): Promise<void> {
     validatedSessionProgress = sanitizeSessionProgressMap(parsedUnknown.sessionProgress);
   }
 
+  let validatedTranslations: Record<string, string> | undefined;
+  if (parsedUnknown.translations !== undefined) {
+    if (!isRecord(parsedUnknown.translations)) {
+      throw new Error('Dữ liệu bản dịch (translations) trong bản sao lưu không hợp lệ.');
+    }
+    validatedTranslations = sanitizeTranslationsMap(parsedUnknown.translations);
+  }
+
   const db = await getDB();
 
   await new Promise<void>((resolve, reject) => {
@@ -950,6 +1093,9 @@ export async function importFullBackup(rawJson: unknown): Promise<void> {
   }
   if (validatedSessionProgress !== undefined) {
     saveAllSessionProgress(validatedSessionProgress);
+  }
+  if (validatedTranslations !== undefined) {
+    saveAllCachedTranslations(validatedTranslations);
   }
 
   markSampleSeeded();

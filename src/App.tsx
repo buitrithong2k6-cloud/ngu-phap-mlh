@@ -7,9 +7,9 @@ import { useState, useEffect, useCallback, useRef, useMemo, Fragment } from 'rea
 import {
   BookOpen, CheckCircle2, XCircle, Settings, Download, Upload,
   ShieldCheck, ArrowRight, RotateCcw, Send, Check,
-  Menu, X, MessageSquareText, ArrowLeft, ChevronDown, Bookmark,
+  Menu, X, MessageSquareText, ArrowLeft, ChevronDown,
   Folder, FolderOpen, FolderPlus, Pencil, Trash2, FolderInput,
-  LayoutGrid, Star, ClipboardCheck
+  LayoutGrid, Star, ClipboardCheck, Languages
 } from 'lucide-react';
 import type {
   AttemptStatus,
@@ -41,6 +41,9 @@ import {
   getTopicProgress,
   saveTopicProgress,
   resetTopicProgress,
+  resetWrongAttemptsInTopic,
+  getCachedTranslation,
+  saveCachedTranslation,
 } from './services/dbService';
 import { gradeQuestion, type GradeResult } from './services/gradingEngine';
 import {
@@ -54,6 +57,7 @@ import {
 import {
   diagnoseGrammar,
   summarizeMistakes,
+  translateQuestionPrompt,
   type ChatHistoryMessage,
   type WrongMistakeItem,
 } from './services/aiClient';
@@ -65,9 +69,10 @@ import PracticeCompletionSummary from './components/PracticeCompletionSummary';
 export default function App() {
   const [topics, setTopics] = useState<TopicPack[]>([]);
   const [attempts, setAttempts] = useState<QuestionAttempt[]>([]);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'practice' | 'review' | 'bookmarks'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'practice'>('dashboard');
   const [selectedTopic, setSelectedTopic] = useState<TopicPack | null>(null);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
+  const [practiceFilter, setPracticeFilter] = useState<'all' | 'wrong' | 'bookmarked'>('all');
 
   // Practice state
   const [userAnswerMCQ, setUserAnswerMCQ] = useState<string>('');
@@ -76,6 +81,13 @@ export default function App() {
 
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [lastResult, setLastResult] = useState<GradeResult | null>(null);
+
+  // Translation state (per question)
+  const [showTranslation, setShowTranslation] = useState(false);
+  const [translationText, setTranslationText] = useState('');
+  const [translationLoading, setTranslationLoading] = useState(false);
+  const [translationError, setTranslationError] = useState('');
+  const translationRequestIdRef = useRef(0);
 
   // AI Diagnostic State
   const [aiLoading, setAiLoading] = useState(false);
@@ -89,6 +101,8 @@ export default function App() {
   const [showNavigatorModal, setShowNavigatorModal] = useState(false);
   const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
   const [isResettingTopic, setIsResettingTopic] = useState(false);
+  const [showResetWrongConfirmModal, setShowResetWrongConfirmModal] = useState(false);
+  const [isResettingWrong, setIsResettingWrong] = useState(false);
   const [showCompletionSummary, setShowCompletionSummary] = useState(false);
   const [mistakeSummaryLoading, setMistakeSummaryLoading] = useState(false);
   const [mistakeSummaryText, setMistakeSummaryText] = useState('');
@@ -115,7 +129,6 @@ export default function App() {
     folderTitle: string;
     isUncategorized: boolean;
   } | null>(null);
-  const [questionOriginTopicMap, setQuestionOriginTopicMap] = useState<Record<string, string>>({});
   const [folderRevision, setFolderRevision] = useState(0);
   const [showCreateFolderModal, setShowCreateFolderModal] = useState(false);
   const [createFolderInput, setCreateFolderInput] = useState('');
@@ -131,12 +144,10 @@ export default function App() {
   const [renameTopicError, setRenameTopicError] = useState('');
   const [deletingTopic, setDeletingTopic] = useState<TopicPack | null>(null);
 
-  // Header mode dropdown, floating tools menu & floating tool modals
-  const [modeDropdownOpen, setModeDropdownOpen] = useState(false);
+  // Floating tools menu & floating tool modals
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [activeToolModal, setActiveToolModal] = useState<'settings' | 'backup' | null>(null);
   const [bookmarkedIds, setBookmarkedIds] = useState<string[]>(() => getBookmarkedIds());
-  const modeDropdownRef = useRef<HTMLDivElement | null>(null);
 
   const loadData = async () => {
     const [loadedTopics, loadedAttempts] = await Promise.all([
@@ -157,19 +168,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const handleOutsideClick = (event: MouseEvent) => {
-      if (
-        modeDropdownOpen &&
-        modeDropdownRef.current &&
-        !modeDropdownRef.current.contains(event.target as Node)
-      ) {
-        setModeDropdownOpen(false);
-      }
-    };
-
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (showResetConfirmModal) {
+        if (showResetWrongConfirmModal) {
+          setShowResetWrongConfirmModal(false);
+        } else if (showResetConfirmModal) {
           setShowResetConfirmModal(false);
         } else if (showNavigatorModal) {
           setShowNavigatorModal(false);
@@ -177,19 +180,15 @@ export default function App() {
           setActiveToolModal(null);
         } else if (toolsMenuOpen) {
           setToolsMenuOpen(false);
-        } else if (modeDropdownOpen) {
-          setModeDropdownOpen(false);
         }
       }
     };
 
-    document.addEventListener('mousedown', handleOutsideClick);
     window.addEventListener('keydown', handleEscape);
     return () => {
-      document.removeEventListener('mousedown', handleOutsideClick);
       window.removeEventListener('keydown', handleEscape);
     };
-  }, [modeDropdownOpen, toolsMenuOpen, activeToolModal, showNavigatorModal, showResetConfirmModal]);
+  }, [toolsMenuOpen, activeToolModal, showNavigatorModal, showResetConfirmModal, showResetWrongConfirmModal]);
 
   void folderRevision;
   const topicMetrics: TopicMetric[] = computeTopicMetrics(topics, attempts);
@@ -218,6 +217,7 @@ export default function App() {
   const totalWrongAll = topicMetrics.reduce((acc, m) => acc + m.wrongCount, 0);
 
   const resetQuestionState = useCallback(() => {
+    translationRequestIdRef.current += 1;
     setUserAnswerMCQ('');
     setUserAnswerFill([]);
     setUserAnswerRewrite('');
@@ -227,12 +227,47 @@ export default function App() {
     setAiChatHistory([]);
     setShowAiPanel(false);
     setAiPrompt('');
+    setShowTranslation(false);
+    setTranslationText('');
+    setTranslationLoading(false);
+    setTranslationError('');
   }, []);
 
-  const applyQuestionDraft = useCallback(
-    (question: GrammarQuestion | undefined, drafts: Record<string, string | string[]>) => {
+  const syncQuestionViewState = useCallback(
+    (
+      question: GrammarQuestion | undefined,
+      topicId: string,
+      attemptsList: QuestionAttempt[],
+      drafts: Record<string, string | string[]>
+    ) => {
       resetQuestionState();
       if (!question) return;
+
+      const existingAttempt = attemptsList.find(
+        (a) => a.topicId === topicId && a.questionId === question.id
+      );
+
+      if (
+        existingAttempt &&
+        (existingAttempt.status === 'correct' || existingAttempt.status === 'wrong')
+      ) {
+        if (question.type === 'mcq' && typeof existingAttempt.userAnswer === 'string') {
+          setUserAnswerMCQ(existingAttempt.userAnswer);
+        } else if (question.type === 'fill_blank' && Array.isArray(existingAttempt.userAnswer)) {
+          setUserAnswerFill([...existingAttempt.userAnswer]);
+        } else if (question.type === 'rewrite' && typeof existingAttempt.userAnswer === 'string') {
+          setUserAnswerRewrite(existingAttempt.userAnswer);
+        }
+
+        const computed = gradeQuestion(question, existingAttempt.userAnswer);
+        setLastResult({
+          ...computed,
+          isCorrect: existingAttempt.status === 'correct',
+        });
+        setIsSubmitted(true);
+        return;
+      }
+
       const draft = drafts[question.id];
       if (draft === undefined) return;
       if (question.type === 'mcq' && typeof draft === 'string') {
@@ -266,61 +301,18 @@ export default function App() {
         ? Math.max(0, Math.min(rawIdx, topic.questions.length - 1))
         : 0;
 
-    setQuestionOriginTopicMap({});
     setSelectedTopic(topic);
+    setPracticeFilter('all');
     setSessionDrafts(initialDrafts);
     setCurrentQuestionIndex(clampedIdx);
     setShowNavigatorModal(false);
     setShowResetConfirmModal(false);
+    setShowResetWrongConfirmModal(false);
     setShowCompletionSummary(false);
     setMistakeSummaryText('');
     setMistakeSummaryError('');
-    applyQuestionDraft(topic.questions[clampedIdx], initialDrafts);
+    syncQuestionViewState(topic.questions[clampedIdx], topic.topicId, attempts, initialDrafts);
     persistSessionProgress(topic.topicId, clampedIdx, initialDrafts);
-    setActiveTab('practice');
-  };
-
-  const startFolderWrongReview = (folder: FolderMetric) => {
-    const attemptMap = new Map<string, QuestionAttempt>();
-    for (const att of attempts) {
-      attemptMap.set(`${att.topicId}::${att.questionId}`, att);
-    }
-
-    const wrongQuestions: GrammarQuestion[] = [];
-    const originMap: Record<string, string> = {};
-
-    for (const topicMetric of folder.topics) {
-      const pack = topics.find((t) => t.topicId === topicMetric.topicId);
-      if (!pack) continue;
-      for (const q of pack.questions) {
-        const att = attemptMap.get(`${pack.topicId}::${q.id}`);
-        if (att && att.status === 'wrong') {
-          wrongQuestions.push(q);
-          originMap[q.id] = pack.topicId;
-        }
-      }
-    }
-
-    if (wrongQuestions.length === 0) return;
-
-    const reviewPack: TopicPack = {
-      topicId: `__folder_review__:${folder.isUncategorized ? 'uncategorized' : folder.folderTitle}`,
-      topicTitle: `Ôn câu sai · ${folder.folderTitle}`,
-      folderTitle: folder.isUncategorized ? undefined : folder.folderTitle,
-      questions: wrongQuestions,
-      importedAt: Date.now(),
-    };
-
-    setQuestionOriginTopicMap(originMap);
-    setSelectedTopic(reviewPack);
-    setSessionDrafts({});
-    setCurrentQuestionIndex(0);
-    setShowNavigatorModal(false);
-    setShowResetConfirmModal(false);
-    setShowCompletionSummary(false);
-    setMistakeSummaryText('');
-    setMistakeSummaryError('');
-    resetQuestionState();
     setActiveTab('practice');
   };
 
@@ -436,10 +428,9 @@ export default function App() {
   const getPracticeQuestionAttempt = useCallback(
     (question: GrammarQuestion): QuestionAttempt | undefined => {
       if (!selectedTopic) return undefined;
-      const resolvedTopicId = questionOriginTopicMap[question.id] ?? selectedTopic.topicId;
-      return practiceAttemptMap.get(`${resolvedTopicId}::${question.id}`);
+      return practiceAttemptMap.get(`${selectedTopic.topicId}::${question.id}`);
     },
-    [selectedTopic, questionOriginTopicMap, practiceAttemptMap]
+    [selectedTopic, practiceAttemptMap]
   );
 
   const getPracticeQuestionStatus = useCallback(
@@ -456,6 +447,7 @@ export default function App() {
         answeredCount: 0,
         correctCount: 0,
         wrongCount: 0,
+        bookmarkedCount: 0,
         accuracyPercent: 0,
         wrongEntries: [] as Array<{ question: GrammarQuestion; attempt: QuestionAttempt }>,
       };
@@ -464,9 +456,13 @@ export default function App() {
     let answeredCount = 0;
     let correctCount = 0;
     let wrongCount = 0;
+    let bookmarkedCount = 0;
     const wrongEntries: Array<{ question: GrammarQuestion; attempt: QuestionAttempt }> = [];
 
     for (const q of selectedTopic.questions) {
+      if (bookmarkedSet.has(q.id)) {
+        bookmarkedCount += 1;
+      }
       const att = getPracticeQuestionAttempt(q);
       if (att && att.status !== 'unanswered') {
         answeredCount += 1;
@@ -487,10 +483,32 @@ export default function App() {
       answeredCount,
       correctCount,
       wrongCount,
+      bookmarkedCount,
       accuracyPercent,
       wrongEntries,
     };
-  }, [selectedTopic, getPracticeQuestionAttempt]);
+  }, [selectedTopic, bookmarkedSet, getPracticeQuestionAttempt]);
+
+  const filteredQuestionIndices = useMemo(() => {
+    if (!selectedTopic) return [];
+    const indices: number[] = [];
+    selectedTopic.questions.forEach((q, idx) => {
+      if (practiceFilter === 'all') {
+        indices.push(idx);
+      } else if (practiceFilter === 'wrong') {
+        if (getPracticeQuestionStatus(q) === 'wrong') {
+          indices.push(idx);
+        }
+      } else if (practiceFilter === 'bookmarked') {
+        if (bookmarkedSet.has(q.id)) {
+          indices.push(idx);
+        }
+      }
+    });
+    return indices;
+  }, [selectedTopic, practiceFilter, getPracticeQuestionStatus, bookmarkedSet]);
+
+  const filteredPosition = filteredQuestionIndices.indexOf(currentQuestionIndex);
 
   const isAllQuestionsAnswered =
     Boolean(selectedTopic) &&
@@ -526,70 +544,175 @@ export default function App() {
       setCurrentQuestionIndex(clamped);
       setShowCompletionSummary(false);
       setShowNavigatorModal(false);
-      applyQuestionDraft(selectedTopic.questions[clamped], sessionDrafts);
+      syncQuestionViewState(selectedTopic.questions[clamped], selectedTopic.topicId, attempts, sessionDrafts);
       persistSessionProgress(selectedTopic.topicId, clamped, sessionDrafts);
     },
-    [selectedTopic, sessionDrafts, applyQuestionDraft, persistSessionProgress]
+    [selectedTopic, attempts, sessionDrafts, syncQuestionViewState, persistSessionProgress]
+  );
+
+  const handleChangePracticeFilter = useCallback(
+    (nextFilter: 'all' | 'wrong' | 'bookmarked') => {
+      if (!selectedTopic) return;
+      setPracticeFilter(nextFilter);
+      setShowCompletionSummary(false);
+
+      const nextIndices: number[] = [];
+      selectedTopic.questions.forEach((q, idx) => {
+        if (nextFilter === 'all') {
+          nextIndices.push(idx);
+        } else if (nextFilter === 'wrong') {
+          if (getPracticeQuestionStatus(q) === 'wrong') {
+            nextIndices.push(idx);
+          }
+        } else if (nextFilter === 'bookmarked') {
+          if (bookmarkedSet.has(q.id)) {
+            nextIndices.push(idx);
+          }
+        }
+      });
+
+      if (nextIndices.length > 0 && !nextIndices.includes(currentQuestionIndex)) {
+        goToQuestion(nextIndices[0]);
+      }
+    },
+    [selectedTopic, getPracticeQuestionStatus, bookmarkedSet, currentQuestionIndex, goToQuestion]
   );
 
   const handleToggleCurrentBookmark = useCallback(() => {
-    if (!currentQuestion) return;
-    toggleBookmark(currentQuestion.id);
-    setBookmarkedIds(getBookmarkedIds());
-  }, [currentQuestion]);
+    if (!currentQuestion || !selectedTopic) return;
+    const isNowBookmarked = toggleBookmark(currentQuestion.id);
+    const updatedIds = getBookmarkedIds();
+    setBookmarkedIds(updatedIds);
+
+    if (practiceFilter === 'bookmarked' && !isNowBookmarked) {
+      const updatedSet = new Set(updatedIds);
+      const remainingIndices: number[] = [];
+      selectedTopic.questions.forEach((q, idx) => {
+        if (updatedSet.has(q.id)) remainingIndices.push(idx);
+      });
+      if (remainingIndices.length > 0) {
+        const nextIdx =
+          remainingIndices.find((idx) => idx > currentQuestionIndex) ?? remainingIndices[0];
+        goToQuestion(nextIdx);
+      }
+    }
+  }, [currentQuestion, selectedTopic, practiceFilter, currentQuestionIndex, goToQuestion]);
 
   const handleConfirmResetTopic = useCallback(async () => {
     if (!selectedTopic) return;
     setIsResettingTopic(true);
     try {
-      if (!selectedTopic.topicId.startsWith('__')) {
-        await resetTopicProgress(selectedTopic.topicId);
-        setAttempts(await getAllAttempts());
-      }
+      await resetTopicProgress(selectedTopic.topicId);
+      const refreshedAttempts = await getAllAttempts();
+      setAttempts(refreshedAttempts);
+      setPracticeFilter('all');
       setSessionDrafts({});
       setCurrentQuestionIndex(0);
       setShowCompletionSummary(false);
       setShowNavigatorModal(false);
       setMistakeSummaryText('');
       setMistakeSummaryError('');
-      resetQuestionState();
+      syncQuestionViewState(selectedTopic.questions[0], selectedTopic.topicId, refreshedAttempts, {});
       setShowResetConfirmModal(false);
     } finally {
       setIsResettingTopic(false);
     }
-  }, [selectedTopic, resetQuestionState]);
+  }, [selectedTopic, syncQuestionViewState]);
+
+  const handleConfirmResetWrongAttempts = useCallback(async () => {
+    if (!selectedTopic) return;
+    setIsResettingWrong(true);
+    try {
+      await resetWrongAttemptsInTopic(selectedTopic.topicId);
+      const refreshedAttempts = await getAllAttempts();
+      setAttempts(refreshedAttempts);
+
+      const updatedProgress = getTopicProgress(selectedTopic.topicId);
+      const nextDrafts = updatedProgress?.drafts ?? {};
+      const rawIdx = updatedProgress?.lastIndex ?? 0;
+      const clampedIdx =
+        selectedTopic.questions.length > 0
+          ? Math.max(0, Math.min(rawIdx, selectedTopic.questions.length - 1))
+          : 0;
+
+      setPracticeFilter('all');
+      setSessionDrafts(nextDrafts);
+      setCurrentQuestionIndex(clampedIdx);
+      setShowCompletionSummary(false);
+      setShowNavigatorModal(false);
+      setMistakeSummaryText('');
+      setMistakeSummaryError('');
+      syncQuestionViewState(
+        selectedTopic.questions[clampedIdx],
+        selectedTopic.topicId,
+        refreshedAttempts,
+        nextDrafts
+      );
+      setShowResetWrongConfirmModal(false);
+    } finally {
+      setIsResettingWrong(false);
+    }
+  }, [selectedTopic, syncQuestionViewState]);
 
   const handleStartTopicWrongReview = useCallback(() => {
     if (!selectedTopic || practiceSummaryStats.wrongEntries.length === 0) return;
+    handleChangePracticeFilter('wrong');
+  }, [selectedTopic, practiceSummaryStats.wrongEntries.length, handleChangePracticeFilter]);
 
-    const wrongQuestions: GrammarQuestion[] = [];
-    const originMap: Record<string, string> = {};
+  const fetchAndCacheTranslation = useCallback(async (question: GrammarQuestion) => {
+    const requestId = ++translationRequestIdRef.current;
+    setTranslationError('');
+    setTranslationText('');
+    setTranslationLoading(true);
+    try {
+      const translated = await translateQuestionPrompt({ prompt: question.prompt });
+      if (translationRequestIdRef.current !== requestId) return;
+      const cleaned = translated.trim();
+      if (!cleaned) {
+        setTranslationError('Không nhận được bản dịch hợp lệ. Vui lòng thử lại.');
+        return;
+      }
+      saveCachedTranslation(question.id, cleaned);
+      setTranslationText(cleaned);
+    } catch (err: unknown) {
+      if (translationRequestIdRef.current !== requestId) return;
+      const message =
+        err instanceof Error ? err.message : 'Không thể dịch câu hỏi lúc này. Vui lòng thử lại.';
+      setTranslationError(message);
+    } finally {
+      if (translationRequestIdRef.current === requestId) {
+        setTranslationLoading(false);
+      }
+    }
+  }, []);
 
-    for (const entry of practiceSummaryStats.wrongEntries) {
-      wrongQuestions.push(entry.question);
-      originMap[entry.question.id] =
-        questionOriginTopicMap[entry.question.id] ?? selectedTopic.topicId;
+  const handleToggleTranslation = useCallback(() => {
+    if (!currentQuestion) return;
+
+    if (showTranslation) {
+      setShowTranslation(false);
+      return;
     }
 
-    const baseTitle = selectedTopic.topicTitle.replace(/^Ôn câu sai\s*·\s*/, '');
-    const reviewPack: TopicPack = {
-      topicId: `__topic_wrong_review__:${selectedTopic.topicId}`,
-      topicTitle: `Ôn câu sai · ${baseTitle}`,
-      folderTitle: selectedTopic.folderTitle,
-      questions: wrongQuestions,
-      importedAt: Date.now(),
-    };
+    setShowTranslation(true);
+    setTranslationError('');
 
-    setQuestionOriginTopicMap(originMap);
-    setSelectedTopic(reviewPack);
-    setSessionDrafts({});
-    setCurrentQuestionIndex(0);
-    setShowCompletionSummary(false);
-    setShowNavigatorModal(false);
-    setMistakeSummaryText('');
-    setMistakeSummaryError('');
-    resetQuestionState();
-  }, [selectedTopic, practiceSummaryStats.wrongEntries, questionOriginTopicMap, resetQuestionState]);
+    const staticTranslation = currentQuestion.translation?.trim();
+    if (staticTranslation) {
+      setTranslationText(staticTranslation);
+      setTranslationLoading(false);
+      return;
+    }
+
+    const cached = getCachedTranslation(currentQuestion.id);
+    if (cached) {
+      setTranslationText(cached);
+      setTranslationLoading(false);
+      return;
+    }
+
+    void fetchAndCacheTranslation(currentQuestion);
+  }, [currentQuestion, showTranslation, fetchAndCacheTranslation]);
 
   const handleSummarizeTopicMistakes = useCallback(async () => {
     if (!selectedTopic || practiceSummaryStats.wrongEntries.length === 0) return;
@@ -693,11 +816,12 @@ export default function App() {
     setMistakeSummaryText('');
     setMistakeSummaryError('');
 
-    const resolvedTopicId = questionOriginTopicMap[currentQ.id] ?? selectedTopic.topicId;
-    const existingAtt = attempts.find((a) => a.questionId === currentQ.id);
+    const existingAtt = attempts.find(
+      (a) => a.topicId === selectedTopic.topicId && a.questionId === currentQ.id
+    );
     const newAttempt: QuestionAttempt = {
       questionId: currentQ.id,
-      topicId: resolvedTopicId,
+      topicId: selectedTopic.topicId,
       status: result.isCorrect ? 'correct' : 'wrong',
       userAnswer: answerPayload,
       wrongCount: (existingAtt?.wrongCount ?? 0) + (result.isCorrect ? 0 : 1),
@@ -713,7 +837,6 @@ export default function App() {
     userAnswerFill,
     userAnswerRewrite,
     attempts,
-    questionOriginTopicMap,
     persistSessionProgress,
   ]);
 
@@ -757,14 +880,63 @@ export default function App() {
     }
   };
 
+  const handlePrevQuestion = useCallback(() => {
+    if (!selectedTopic) return;
+    if (showCompletionSummary) {
+      setShowCompletionSummary(false);
+      return;
+    }
+    if (practiceFilter !== 'all') {
+      if (filteredPosition > 0) {
+        goToQuestion(filteredQuestionIndices[filteredPosition - 1]);
+      }
+      return;
+    }
+    if (currentQuestionIndex > 0) {
+      goToQuestion(currentQuestionIndex - 1);
+    }
+  }, [
+    selectedTopic,
+    showCompletionSummary,
+    practiceFilter,
+    filteredPosition,
+    filteredQuestionIndices,
+    currentQuestionIndex,
+    goToQuestion,
+  ]);
+
   const handleNextQuestion = useCallback(() => {
     if (!selectedTopic) return;
+    if (practiceFilter !== 'all') {
+      if (filteredPosition >= 0 && filteredPosition < filteredQuestionIndices.length - 1) {
+        goToQuestion(filteredQuestionIndices[filteredPosition + 1]);
+      } else {
+        setShowCompletionSummary(true);
+      }
+      return;
+    }
     if (currentQuestionIndex < selectedTopic.questions.length - 1) {
       goToQuestion(currentQuestionIndex + 1);
     } else {
       setShowCompletionSummary(true);
     }
-  }, [selectedTopic, currentQuestionIndex, goToQuestion]);
+  }, [
+    selectedTopic,
+    practiceFilter,
+    filteredPosition,
+    filteredQuestionIndices,
+    currentQuestionIndex,
+    goToQuestion,
+  ]);
+
+  const canGoPrev =
+    showCompletionSummary ||
+    (practiceFilter !== 'all' ? filteredPosition > 0 : currentQuestionIndex > 0);
+
+  const hasNextInFilter =
+    practiceFilter !== 'all'
+      ? filteredPosition >= 0 && filteredPosition < filteredQuestionIndices.length - 1
+      : Boolean(selectedTopic && currentQuestionIndex < selectedTopic.questions.length - 1);
 
   const isAnyModalOpen =
     activeToolModal !== null ||
@@ -772,6 +944,7 @@ export default function App() {
     showCreateFolderModal ||
     showNavigatorModal ||
     showResetConfirmModal ||
+    showResetWrongConfirmModal ||
     Boolean(renamingFolder) ||
     Boolean(deletingFolder) ||
     Boolean(movingTopic) ||
@@ -780,7 +953,15 @@ export default function App() {
 
   // Keyboard shortcut: Enter to check answer or advance to next question
   useEffect(() => {
-    if (activeTab !== 'practice' || !selectedTopic || isAnyModalOpen || showCompletionSummary) return;
+    if (
+      activeTab !== 'practice' ||
+      !selectedTopic ||
+      isAnyModalOpen ||
+      showCompletionSummary ||
+      filteredQuestionIndices.length === 0
+    ) {
+      return;
+    }
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Enter' || event.isComposing) return;
@@ -812,50 +993,59 @@ export default function App() {
     selectedTopic,
     isAnyModalOpen,
     showCompletionSummary,
+    filteredQuestionIndices.length,
     isSubmitted,
     canSubmitCurrent,
     handleCheckAnswer,
     handleNextQuestion,
   ]);
 
-  const wrongAttempts = attempts.filter((a) => a.status === 'wrong');
-  const wrongQuestionsList = wrongAttempts
-    .map((att) => {
-      const topic = topics.find((t) => t.topicId === att.topicId);
-      const question = topic?.questions.find((q) => q.id === att.questionId);
-      return { topic, question, attempt: att };
-    })
-    .filter(
-      (item): item is { topic: TopicPack; question: NonNullable<typeof item.question>; attempt: QuestionAttempt } =>
-        Boolean(item.topic && item.question)
-    );
-
-  const bookmarkedQuestionsList = bookmarkedIds
-    .map((qId) => {
-      for (const topic of topics) {
-        const question = topic.questions.find((q) => q.id === qId);
-        if (question) {
-          const attempt = attempts.find(
-            (a) => a.questionId === qId && a.topicId === topic.topicId
-          );
-          return { topic, question, attempt };
-        }
-      }
-      return null;
-    })
-    .filter(
-      (item): item is { topic: TopicPack; question: GrammarQuestion; attempt: QuestionAttempt | undefined } =>
-        item !== null
-    );
-
   const isRootHome = activeTab === 'dashboard' && !activeFolderMetric;
 
-  const currentModeLabel =
-    activeTab === 'review'
-      ? `Ôn câu sai${wrongQuestionsList.length > 0 ? ` (${wrongQuestionsList.length})` : ''}`
-      : activeTab === 'bookmarks'
-      ? `Câu đã lưu${bookmarkedQuestionsList.length > 0 ? ` (${bookmarkedQuestionsList.length})` : ''}`
-      : 'Chuyên đề';
+  const renderTranslationToggle = () => {
+    if (!currentQuestion) return null;
+    return (
+      <div className="space-y-2.5 pt-1">
+        <button
+          type="button"
+          aria-expanded={showTranslation}
+          onClick={handleToggleTranslation}
+          className={`min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+            showTranslation
+              ? 'border-[#BFDBFE] bg-[#EFF6FF] text-[#1E40AF]'
+              : 'border-[#E2E8F0] bg-[#F8FAFC] hover:bg-slate-100 hover:border-slate-300 text-slate-600'
+          }`}
+        >
+          <Languages className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>{showTranslation ? 'Dịch nghĩa ▴' : 'Dịch nghĩa ▾'}</span>
+        </button>
+
+        {showTranslation && (
+          <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] px-4 py-3 text-sm text-slate-700 leading-relaxed">
+            {translationLoading ? (
+              <div className="flex items-center gap-2 text-xs text-slate-500" aria-busy="true">
+                <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-[#1E40AF] border-t-transparent animate-spin shrink-0" />
+                <span>Đang dịch nghĩa câu hỏi...</span>
+              </div>
+            ) : translationError ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-[#B91C1C]">{translationError}</span>
+                <button
+                  type="button"
+                  onClick={() => void fetchAndCacheTranslation(currentQuestion)}
+                  className="text-xs font-semibold text-[#1E40AF] hover:underline"
+                >
+                  Thử lại
+                </button>
+              </div>
+            ) : (
+              <p className="text-sm text-slate-700 leading-relaxed">{translationText}</p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const renderInlineFillBlankPrompt = (question: GrammarQuestion) => {
     const sortedBlanks = [...(question.blanks ?? [])].sort((a, b) => a.index - b.index);
@@ -913,8 +1103,10 @@ export default function App() {
               aria-label={`Ô trống ${blankNum}`}
               placeholder="..."
               disabled={isSubmitted}
+              readOnly={isSubmitted}
               value={val}
               onChange={(e) => {
+                if (isSubmitted) return;
                 const next = [...userAnswerFill];
                 next[slotPos] = e.target.value;
                 setUserAnswerFill(next);
@@ -947,10 +1139,12 @@ export default function App() {
     const unreferencedBlanks = sortedBlanks.filter((b) => !matchedIndices.has(b.index));
 
     return (
-      <div className="space-y-5">
+      <div className="space-y-4">
         <div className="font-english text-lg sm:text-[19px] leading-[2.4] text-slate-900">
           {inlineNodes}
         </div>
+
+        {renderTranslationToggle()}
 
         {unreferencedBlanks.length > 0 && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
@@ -976,8 +1170,10 @@ export default function App() {
                     aria-label={`Ô trống ${b.index}`}
                     placeholder={`Nhập đáp án ô ${b.index}...`}
                     disabled={isSubmitted}
+                    readOnly={isSubmitted}
                     value={userAnswerFill[slotPos] ?? ''}
                     onChange={(e) => {
+                      if (isSubmitted) return;
                       const next = [...userAnswerFill];
                       next[slotPos] = e.target.value;
                       setUserAnswerFill(next);
@@ -996,9 +1192,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col font-sans">
-      {/* Top Bar: Compact 3-Zone Header (Brand · Mode Dropdown · Floating Tools ≡) */}
+      {/* Top Bar: Clean 2-Zone Header (Brand Left · Floating Tools Menu ≡ Right) */}
       <header className="bg-white/95 backdrop-blur-sm border-b border-[#E2E8F0] sticky top-0 z-40">
-        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 sm:h-16 grid grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-4">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4">
           {/* Left Zone: Compact App Name */}
           <div className="flex items-center justify-start min-w-0">
             <button
@@ -1006,123 +1202,12 @@ export default function App() {
               onClick={() => {
                 setSelectedFolder(null);
                 setActiveTab('dashboard');
-                setModeDropdownOpen(false);
                 setToolsMenuOpen(false);
               }}
               className="text-sm sm:text-base font-bold tracking-tight text-slate-900 hover:text-[#1E40AF] transition-colors duration-150 whitespace-nowrap shrink-0 min-h-[44px] inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] rounded-md"
             >
               GrammarMaster
             </button>
-          </div>
-
-          {/* Center Zone: Compact Mode Selector Pill Dropdown */}
-          <div className="relative flex items-center justify-center" ref={modeDropdownRef}>
-            <button
-              type="button"
-              aria-haspopup="menu"
-              aria-expanded={modeDropdownOpen}
-              onClick={() => {
-                setToolsMenuOpen(false);
-                setModeDropdownOpen((prev) => !prev);
-              }}
-              className={`min-h-[40px] px-3.5 sm:px-4 py-1.5 rounded-full border text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
-                modeDropdownOpen
-                  ? 'border-[#1E40AF] bg-[#EFF6FF] text-[#1E40AF] shadow-xs'
-                  : 'border-[#E2E8F0] bg-[#F8FAFC] hover:bg-slate-100 hover:border-slate-300 text-slate-800'
-              }`}
-            >
-              <span className="tabular-nums">{currentModeLabel}</span>
-              <ChevronDown
-                className={`w-3.5 h-3.5 text-slate-500 transition-transform duration-150 shrink-0 ${
-                  modeDropdownOpen ? 'rotate-180 text-[#1E40AF]' : ''
-                }`}
-              />
-            </button>
-
-            <div
-              role="menu"
-              aria-label="Chọn chế độ luyện tập"
-              className={`absolute top-full left-1/2 -translate-x-1/2 mt-2 w-56 rounded-xl bg-white border border-[#E2E8F0] shadow-xl p-1.5 z-50 origin-top transition-all duration-150 ${
-                modeDropdownOpen
-                  ? 'opacity-100 scale-100 translate-y-0 pointer-events-auto'
-                  : 'opacity-0 scale-95 -translate-y-1 pointer-events-none'
-              }`}
-            >
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setSelectedFolder(null);
-                  setActiveTab('dashboard');
-                  setModeDropdownOpen(false);
-                }}
-                className={`w-full min-h-[42px] px-3 py-2 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors duration-150 ${
-                  activeTab === 'dashboard' || activeTab === 'practice'
-                    ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
-                    : 'text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                  <BookOpen className="w-4 h-4 shrink-0" />
-                  <span>Chuyên đề</span>
-                </span>
-                {(activeTab === 'dashboard' || activeTab === 'practice') && (
-                  <Check className="w-4 h-4 shrink-0 text-[#1E40AF]" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setActiveTab('review');
-                  setModeDropdownOpen(false);
-                }}
-                className={`w-full min-h-[42px] px-3 py-2 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors duration-150 ${
-                  activeTab === 'review'
-                    ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
-                    : 'text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                  <RotateCcw className="w-4 h-4 shrink-0" />
-                  <span>Ôn câu sai</span>
-                </span>
-                <span
-                  className={`font-mono tabular-nums text-xs font-semibold ${
-                    wrongQuestionsList.length > 0 ? 'text-[#B91C1C]' : 'text-slate-400'
-                  }`}
-                >
-                  {wrongQuestionsList.length}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setActiveTab('bookmarks');
-                  setModeDropdownOpen(false);
-                }}
-                className={`w-full min-h-[42px] px-3 py-2 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors duration-150 ${
-                  activeTab === 'bookmarks'
-                    ? 'bg-[#EFF6FF] text-[#1E40AF] font-semibold'
-                    : 'text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                  <Bookmark className="w-4 h-4 shrink-0" />
-                  <span>Câu đã lưu</span>
-                </span>
-                <span
-                  className={`font-mono tabular-nums text-xs font-semibold ${
-                    bookmarkedQuestionsList.length > 0 ? 'text-[#1E40AF]' : 'text-slate-400'
-                  }`}
-                >
-                  {bookmarkedQuestionsList.length}
-                </span>
-              </button>
-            </div>
           </div>
 
           {/* Right Zone: Floating Tools Menu Trigger (≡) */}
@@ -1132,10 +1217,7 @@ export default function App() {
               aria-label={toolsMenuOpen ? 'Đóng menu công cụ' : 'Mở menu công cụ'}
               aria-haspopup="menu"
               aria-expanded={toolsMenuOpen}
-              onClick={() => {
-                setModeDropdownOpen(false);
-                setToolsMenuOpen((prev) => !prev);
-              }}
+              onClick={() => setToolsMenuOpen((prev) => !prev)}
               className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
                 toolsMenuOpen
                   ? 'bg-[#EFF6FF] text-[#1E40AF]'
@@ -1565,22 +1647,6 @@ export default function App() {
                         </div>
                       </div>
                     </div>
-
-                    <button
-                      type="button"
-                      disabled={activeFolderMetric.wrongCount === 0}
-                      onClick={() => startFolderWrongReview(activeFolderMetric)}
-                      className={`min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold transition-all duration-150 inline-flex items-center justify-center gap-2 shrink-0 ${
-                        activeFolderMetric.wrongCount > 0
-                          ? 'bg-[#B91C1C] hover:bg-[#991B1B] text-white shadow-sm active:scale-[0.98] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B91C1C] focus-visible:ring-offset-2'
-                          : 'bg-slate-100 text-slate-400 border border-[#E2E8F0] cursor-not-allowed'
-                      }`}
-                    >
-                      <RotateCcw className="w-4 h-4 shrink-0" />
-                      <span>
-                        Ôn toàn bộ câu sai của thư mục này ({activeFolderMetric.wrongCount} câu)
-                      </span>
-                    </button>
                   </div>
                 </div>
 
@@ -1746,7 +1812,7 @@ export default function App() {
         {activeTab === 'practice' && selectedTopic && currentQuestion && (
           <div className="max-w-3xl mx-auto space-y-6">
             {/* Practice Header Strip */}
-            <div className="flex flex-col gap-3 pb-4 border-b border-[#E2E8F0]">
+            <div className="flex flex-col gap-3.5 pb-4 border-b border-[#E2E8F0]">
               <div className="flex items-start justify-between gap-3">
                 <div className="space-y-1 min-w-0">
                   <button
@@ -1765,9 +1831,8 @@ export default function App() {
                   </h2>
                 </div>
 
-                {/* Compact Reset & Summary Controls */}
-                <div className="flex items-center gap-2 shrink-0 pt-1">
-                  {isAllQuestionsAnswered && !showCompletionSummary && (
+                {isAllQuestionsAnswered && !showCompletionSummary && (
+                  <div className="shrink-0 pt-1">
                     <button
                       type="button"
                       onClick={() => setShowCompletionSummary(true)}
@@ -1776,37 +1841,101 @@ export default function App() {
                       <ClipboardCheck className="w-4 h-4 shrink-0" />
                       <span>Xem tổng kết</span>
                     </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Topic-Isolated Filter Tabs & Reset Actions */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div
+                  role="tablist"
+                  aria-label="Lọc câu hỏi trong bài này"
+                  className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 border border-[#E2E8F0] self-start max-w-full overflow-x-auto"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={practiceFilter === 'all'}
+                    onClick={() => handleChangePracticeFilter('all')}
+                    className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-all duration-150 font-mono tabular-nums ${
+                      practiceFilter === 'all'
+                        ? 'bg-white text-[#1E40AF] shadow-xs border border-[#E2E8F0]'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Tất cả ({practiceSummaryStats.totalQuestions})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={practiceFilter === 'wrong'}
+                    onClick={() => handleChangePracticeFilter('wrong')}
+                    className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-all duration-150 font-mono tabular-nums ${
+                      practiceFilter === 'wrong'
+                        ? 'bg-white text-[#B91C1C] shadow-xs border border-[#FECACA]'
+                        : practiceSummaryStats.wrongCount > 0
+                        ? 'text-[#B91C1C] hover:bg-white/60'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Câu sai ({practiceSummaryStats.wrongCount})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={practiceFilter === 'bookmarked'}
+                    onClick={() => handleChangePracticeFilter('bookmarked')}
+                    className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-all duration-150 font-mono tabular-nums ${
+                      practiceFilter === 'bookmarked'
+                        ? 'bg-white text-[#B45309] shadow-xs border border-[#FDE68A]'
+                        : practiceSummaryStats.bookmarkedCount > 0
+                        ? 'text-[#B45309] hover:bg-white/60'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Đã lưu ({practiceSummaryStats.bookmarkedCount})
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {practiceSummaryStats.wrongCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowResetWrongConfirmModal(true)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B91C1C]"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                      <span>Làm lại câu sai</span>
+                    </button>
                   )}
                   <button
                     type="button"
-                    aria-label="Làm lại bài này từ câu 1"
+                    aria-label="Làm lại tất cả các câu trong bài từ câu 1"
                     onClick={() => setShowResetConfirmModal(true)}
-                    className="min-h-[40px] min-w-[40px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#FEF2F2] hover:border-[#FECACA] hover:text-[#B91C1C] text-slate-700 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#FEF2F2] hover:border-[#FECACA] hover:text-[#B91C1C] text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
                   >
-                    <RotateCcw className="w-4 h-4 shrink-0" />
-                    <span>Làm lại</span>
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    <span>Làm lại tất cả</span>
                   </button>
                 </div>
               </div>
 
               {/* Question Navigation Bar with Clickable Question Navigator Grid Trigger */}
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 pt-0.5">
                 <span className="text-xs font-mono tabular-nums text-slate-500">
                   Đã làm {practiceSummaryStats.answeredCount}/{selectedTopic.questions.length} câu
+                  <span className="mx-1.5 text-slate-300">·</span>
+                  <span className="text-[#047857] font-semibold">{practiceSummaryStats.correctCount} đúng</span>
+                  <span className="mx-1 text-slate-300">/</span>
+                  <span className="text-[#B91C1C] font-semibold">{practiceSummaryStats.wrongCount} sai</span>
                 </span>
 
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     aria-label="Câu trước"
-                    disabled={currentQuestionIndex === 0 && !showCompletionSummary}
-                    onClick={() => {
-                      if (showCompletionSummary) {
-                        setShowCompletionSummary(false);
-                      } else if (currentQuestionIndex > 0) {
-                        goToQuestion(currentQuestionIndex - 1);
-                      }
-                    }}
+                    disabled={!canGoPrev || filteredQuestionIndices.length === 0}
+                    onClick={handlePrevQuestion}
                     className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
                   >
                     <ArrowLeft className="w-4 h-4" />
@@ -1822,7 +1951,9 @@ export default function App() {
                   >
                     <LayoutGrid className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>
-                      Câu {currentQuestionIndex + 1} / {selectedTopic.questions.length}
+                      {practiceFilter !== 'all' && filteredQuestionIndices.length > 0 && filteredPosition >= 0
+                        ? `Câu ${currentQuestionIndex + 1} (${filteredPosition + 1}/${filteredQuestionIndices.length})`
+                        : `Câu ${currentQuestionIndex + 1} / ${selectedTopic.questions.length}`}
                     </span>
                     <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-75" aria-hidden="true" />
                   </button>
@@ -1830,12 +1961,8 @@ export default function App() {
                   <button
                     type="button"
                     aria-label="Câu tiếp theo"
-                    disabled={currentQuestionIndex === selectedTopic.questions.length - 1 || showCompletionSummary}
-                    onClick={() => {
-                      if (currentQuestionIndex < selectedTopic.questions.length - 1) {
-                        goToQuestion(currentQuestionIndex + 1);
-                      }
-                    }}
+                    disabled={!hasNextInFilter || showCompletionSummary || filteredQuestionIndices.length === 0}
+                    onClick={handleNextQuestion}
                     className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
                   >
                     <ArrowRight className="w-4 h-4" />
@@ -1864,6 +1991,35 @@ export default function App() {
                   setActiveTab('dashboard');
                 }}
               />
+            ) : filteredQuestionIndices.length === 0 ? (
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-8 sm:p-10 text-center space-y-4">
+                <div className="w-12 h-12 rounded-full bg-[#F8FAFC] border border-[#E2E8F0] text-slate-500 inline-flex items-center justify-center mx-auto">
+                  {practiceFilter === 'wrong' ? (
+                    <CheckCircle2 className="w-6 h-6 text-[#047857]" />
+                  ) : (
+                    <Star className="w-6 h-6 text-[#D97706]" />
+                  )}
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900">
+                    {practiceFilter === 'wrong'
+                      ? 'Chưa có câu sai nào trong bài này'
+                      : 'Chưa có câu nào được lưu trong bài này'}
+                  </h3>
+                  <p className="text-sm text-slate-600">
+                    {practiceFilter === 'wrong'
+                      ? 'Tất cả các câu bạn đã làm trong bài hiện đều chính xác hoặc chưa có câu làm sai.'
+                      : 'Bấm biểu tượng ngôi sao ở góc trên câu hỏi để lưu nhanh những câu cần chú ý.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleChangePracticeFilter('all')}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
+                >
+                  Xem tất cả câu hỏi
+                </button>
+              </div>
             ) : (
               <>
                 {/* Thin Question Progress Bar */}
@@ -1871,7 +2027,11 @@ export default function App() {
                   <div
                     className="h-full bg-[#1E40AF] transition-all duration-200"
                     style={{
-                      width: `${((currentQuestionIndex + 1) / selectedTopic.questions.length) * 100}%`,
+                      width: `${
+                        practiceFilter !== 'all' && filteredQuestionIndices.length > 0 && filteredPosition >= 0
+                          ? ((filteredPosition + 1) / filteredQuestionIndices.length) * 100
+                          : ((currentQuestionIndex + 1) / selectedTopic.questions.length) * 100
+                      }%`,
                     }}
                   />
                 </div>
@@ -1927,10 +2087,13 @@ export default function App() {
                 {currentQuestion.type === 'fill_blank' ? (
                   renderInlineFillBlankPrompt(currentQuestion)
                 ) : currentQuestion.type === 'mcq' ? (
-                  <div className="space-y-6">
-                    <p className="font-english text-lg sm:text-[19px] font-medium text-slate-900 whitespace-pre-wrap leading-relaxed">
-                      {currentQuestion.prompt}
-                    </p>
+                  <div className="space-y-5">
+                    <div className="space-y-2.5">
+                      <p className="font-english text-lg sm:text-[19px] font-medium text-slate-900 whitespace-pre-wrap leading-relaxed">
+                        {currentQuestion.prompt}
+                      </p>
+                      {renderTranslationToggle()}
+                    </div>
 
                     <div className="space-y-3" role="radiogroup" aria-label="Các phương án trả lời">
                       {(currentQuestion.options ?? []).map((opt) => {
@@ -1959,6 +2122,7 @@ export default function App() {
                             aria-checked={isSelected}
                             disabled={isSubmitted}
                             onClick={() => {
+                              if (isSubmitted) return;
                               setUserAnswerMCQ(opt.id);
                               updateDraftForCurrentQuestion(opt.id);
                             }}
@@ -2004,9 +2168,12 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="space-y-4">
-                    <p className="font-english text-lg sm:text-[19px] font-medium text-slate-900 whitespace-pre-wrap leading-relaxed">
-                      {currentQuestion.prompt}
-                    </p>
+                    <div className="space-y-2.5">
+                      <p className="font-english text-lg sm:text-[19px] font-medium text-slate-900 whitespace-pre-wrap leading-relaxed">
+                        {currentQuestion.prompt}
+                      </p>
+                      {renderTranslationToggle()}
+                    </div>
                     <div>
                       <label htmlFor="rewrite-answer" className="sr-only">
                         Câu viết lại của bạn
@@ -2015,9 +2182,11 @@ export default function App() {
                         id="rewrite-answer"
                         rows={3}
                         disabled={isSubmitted}
+                        readOnly={isSubmitted}
                         placeholder="Nhập câu viết lại hoàn chỉnh (nhấn Enter để chấm bài, Shift+Enter để xuống dòng)..."
                         value={userAnswerRewrite}
                         onChange={(e) => {
+                          if (isSubmitted) return;
                           const nextVal = e.target.value;
                           setUserAnswerRewrite(nextVal);
                           updateDraftForCurrentQuestion(nextVal);
@@ -2327,12 +2496,8 @@ export default function App() {
               <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
                 <button
                   type="button"
-                  disabled={currentQuestionIndex === 0}
-                  onClick={() => {
-                    if (currentQuestionIndex > 0) {
-                      goToQuestion(currentQuestionIndex - 1);
-                    }
-                  }}
+                  disabled={!canGoPrev}
+                  onClick={handlePrevQuestion}
                   className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-sm font-semibold transition-all inline-flex items-center gap-1.5 shrink-0"
                 >
                   <ArrowLeft className="w-4 h-4" />
@@ -2340,7 +2505,10 @@ export default function App() {
                 </button>
 
                 <div className="text-xs text-slate-500 font-mono tabular-nums hidden md:block truncate">
-                  {selectedTopic.topicTitle} · Câu {currentQuestionIndex + 1}/{selectedTopic.questions.length}
+                  {selectedTopic.topicTitle} ·{' '}
+                  {practiceFilter !== 'all' && filteredQuestionIndices.length > 0 && filteredPosition >= 0
+                    ? `Câu ${currentQuestionIndex + 1} (${filteredPosition + 1}/${filteredQuestionIndices.length})`
+                    : `Câu ${currentQuestionIndex + 1}/${selectedTopic.questions.length}`}
                 </div>
 
                 {!isSubmitted ? (
@@ -2360,9 +2528,7 @@ export default function App() {
                     className="min-h-[44px] px-6 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#047857] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-2 shadow-sm"
                   >
                     <span>
-                      {currentQuestionIndex < selectedTopic.questions.length - 1
-                        ? 'Câu tiếp theo'
-                        : 'Xem tổng kết'}
+                      {hasNextInFilter ? 'Câu tiếp theo' : 'Xem tổng kết'}
                     </span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
@@ -2370,167 +2536,6 @@ export default function App() {
               </div>
             </div>
               </>
-            )}
-          </div>
-        )}
-
-        {activeTab === 'review' && (
-          <div className="space-y-6 max-w-4xl mx-auto">
-            <div className="border-b border-[#E2E8F0] pb-5">
-              <h1 className="text-2xl font-bold text-slate-900">Ôn tập các câu trả lời sai</h1>
-              <p className="text-sm text-slate-600 mt-1">
-                Khi làm lại đúng, câu hỏi sẽ tự động chuyển sang trạng thái hoàn thành và giảm tỷ lệ % cần ôn tập.
-              </p>
-            </div>
-
-            {wrongQuestionsList.length === 0 ? (
-              <div className="bg-white border border-[#E2E8F0] rounded-xl p-10 text-center space-y-4">
-                <div className="w-12 h-12 rounded-full bg-[#ECFDF5] text-[#047857] inline-flex items-center justify-center mx-auto">
-                  <CheckCircle2 className="w-6 h-6" />
-                </div>
-                <div className="space-y-1">
-                  <h2 className="text-lg font-bold text-slate-900">Không có câu sai nào cần ôn lại</h2>
-                  <p className="text-sm text-slate-600">
-                    Bạn đã xử lý xong các lỗi sai hoặc chưa ghi nhận câu trả lời sai nào.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('dashboard')}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
-                >
-                  Quay về danh sách chuyên đề
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {wrongQuestionsList.map((item) => (
-                  <div
-                    key={item.question.id}
-                    className="bg-white border border-[#E2E8F0] rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                        <span className="font-semibold text-slate-700">{item.topic.topicTitle}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{item.question.section}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums font-semibold text-[#B91C1C]">
-                          Sai {item.attempt.wrongCount} lần
-                        </span>
-                      </div>
-                      <h3 className="font-english text-base font-medium text-slate-900 leading-relaxed">
-                        {item.question.prompt}
-                      </h3>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const qIdx = item.topic.questions.findIndex((q) => q.id === item.question.id);
-                        startTopicPractice(item.topic, qIdx !== -1 ? qIdx : 0);
-                      }}
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1E40AF] text-sm font-semibold whitespace-nowrap shrink-0 transition-all duration-150 active:scale-[0.98] inline-flex items-center justify-center gap-1.5"
-                    >
-                      <span>Làm lại</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeTab === 'bookmarks' && (
-          <div className="space-y-6 max-w-4xl mx-auto">
-            <div className="border-b border-[#E2E8F0] pb-5">
-              <h1 className="text-2xl font-bold text-slate-900">Câu hỏi đã lưu</h1>
-              <p className="text-sm text-slate-600 mt-1">
-                Danh sách các câu ngữ pháp bạn đã đánh dấu để xem lại nhanh bất cứ lúc nào.
-              </p>
-            </div>
-
-            {bookmarkedQuestionsList.length === 0 ? (
-              <div className="bg-white border border-[#E2E8F0] rounded-xl p-10 text-center space-y-4">
-                <div className="w-12 h-12 rounded-full bg-[#EFF6FF] text-[#1E40AF] inline-flex items-center justify-center mx-auto">
-                  <Bookmark className="w-6 h-6" />
-                </div>
-                <div className="space-y-1">
-                  <h2 className="text-lg font-bold text-slate-900">Chưa có câu hỏi nào được lưu</h2>
-                  <p className="text-sm text-slate-600">
-                    Đánh dấu những câu khó hoặc cấu trúc hay nhầm trong lúc làm bài để ôn tập tập trung tại đây.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedFolder(null);
-                    setActiveTab('dashboard');
-                  }}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
-                >
-                  Quay về danh sách chuyên đề
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {bookmarkedQuestionsList.map((item) => (
-                  <div
-                    key={item.question.id}
-                    className="bg-white border border-[#E2E8F0] rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1.5 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                        <span className="font-semibold text-slate-700">{item.topic.topicTitle}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{item.question.section}</span>
-                        {item.attempt && item.attempt.status !== 'unanswered' && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span
-                              className={`font-semibold ${
-                                item.attempt.status === 'correct'
-                                  ? 'text-[#047857]'
-                                  : 'text-[#B91C1C]'
-                              }`}
-                            >
-                              {item.attempt.status === 'correct' ? 'Đã làm đúng' : 'Đang cần ôn'}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                      <h3 className="font-english text-base font-medium text-slate-900 leading-relaxed">
-                        {item.question.prompt}
-                      </h3>
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          toggleBookmark(item.question.id);
-                          setBookmarkedIds(getBookmarkedIds());
-                        }}
-                        className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#E2E8F0] bg-white hover:bg-slate-50 text-slate-600 text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors"
-                      >
-                        Bỏ lưu
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const qIdx = item.topic.questions.findIndex((q) => q.id === item.question.id);
-                          startTopicPractice(item.topic, qIdx !== -1 ? qIdx : 0);
-                        }}
-                        className="min-h-[44px] px-4 py-2 rounded-xl bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1E40AF] text-sm font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.98] inline-flex items-center justify-center gap-1.5"
-                      >
-                        <span>Mở câu này</span>
-                        <ArrowRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
             )}
           </div>
         )}
@@ -3386,12 +3391,17 @@ export default function App() {
           currentIndex={currentQuestionIndex}
           getQuestionStatus={getPracticeQuestionStatus}
           bookmarkedSet={bookmarkedSet}
-          onSelectQuestion={(idx) => goToQuestion(idx)}
+          onSelectQuestion={(idx) => {
+            if (practiceFilter !== 'all' && !filteredQuestionIndices.includes(idx)) {
+              setPracticeFilter('all');
+            }
+            goToQuestion(idx);
+          }}
           onClose={() => setShowNavigatorModal(false)}
         />
       )}
 
-      {/* Modal Xác nhận Làm lại bài tập */}
+      {/* Modal Xác nhận Làm lại tất cả bài tập */}
       {showResetConfirmModal && selectedTopic && (
         <ResetTopicModal
           topicTitle={selectedTopic.topicTitle}
@@ -3399,6 +3409,66 @@ export default function App() {
           onCancel={() => setShowResetConfirmModal(false)}
           onConfirm={() => void handleConfirmResetTopic()}
         />
+      )}
+
+      {/* Modal Xác nhận Làm lại câu sai trong bài */}
+      {showResetWrongConfirmModal && selectedTopic && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-wrong-modal-title"
+          onClick={() => !isResettingWrong && setShowResetWrongConfirmModal(false)}
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl animate-modal-in"
+          >
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
+              <h2 id="reset-wrong-modal-title" className="text-lg font-bold text-slate-900">
+                Làm lại câu sai
+              </h2>
+              <button
+                type="button"
+                aria-label="Đóng hộp thoại xác nhận làm lại câu sai"
+                disabled={isResettingWrong}
+                onClick={() => setShowResetWrongConfirmModal(false)}
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition-colors disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <p className="text-sm text-slate-800 leading-relaxed">
+                Đặt lại <span className="font-bold text-[#B91C1C]">{practiceSummaryStats.wrongCount} câu làm sai</span> trong bài này để làm lại? Các câu bạn đã làm đúng sẽ được giữ nguyên.
+              </p>
+              <p className="text-xs text-slate-500">
+                Bộ đề: <span className="font-semibold text-slate-700">{selectedTopic.topicTitle}</span>
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                disabled={isResettingWrong}
+                onClick={() => setShowResetWrongConfirmModal(false)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold transition-all active:scale-95 disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={isResettingWrong}
+                onClick={() => void handleConfirmResetWrongAttempts()}
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-sm font-semibold transition-all active:scale-95 disabled:opacity-50 inline-flex items-center gap-2"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>{isResettingWrong ? 'Đang đặt lại...' : 'Làm lại câu sai'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       <footer className="border-t border-[#E2E8F0] bg-white py-5 text-center text-xs text-slate-500 mt-12">

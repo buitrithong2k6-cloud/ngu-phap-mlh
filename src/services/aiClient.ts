@@ -33,6 +33,14 @@ export interface SummarizeMistakesResponse {
   summary: string;
 }
 
+export interface TranslateQuestionRequest {
+  prompt: string;
+}
+
+export interface TranslateQuestionResponse {
+  translation: string;
+}
+
 const PRIMARY_MODELS = [
   'gemini-3.1-flash-lite-preview',
   'gemini-3.1-flash-lite',
@@ -144,6 +152,30 @@ Hãy phân tích ngắn gọn bằng tiếng Việt theo đúng 2 phần rõ rà
   return { systemInstruction, prompt };
 }
 
+function buildBrowserTranslatePrompt(sourcePrompt: string): {
+  systemInstruction: string;
+  prompt: string;
+} {
+  const systemInstruction =
+    'Bạn là dịch giả chuyên dịch câu bài tập ngữ pháp tiếng Anh sang tiếng Việt tự nhiên, sát ngữ cảnh ngữ pháp. Chỉ trả về duy nhất bản dịch tiếng Việt thuần văn bản, tuyệt đối không dùng Markdown (không **, *, _, #, `), không dùng ký tự $, không giải thích thêm và không chèn nhãn mở đầu.';
+
+  const prompt = `Hãy dịch câu bài tập tiếng Anh sau sang tiếng Việt thật tự nhiên và sát ngữ cảnh ngữ pháp. Nếu câu có chỗ trống dạng {{1}}, {{2}} hoặc kèm từ gợi ý trong ngoặc như {{1}} (verb), hãy dịch mượt theo nghĩa hoàn chỉnh của câu (không giữ lại ký hiệu {{1}} hay từ gợi ý tiếng Anh trong bản dịch). Chỉ trả về duy nhất bản dịch tiếng Việt thuần văn bản, không markdown, không ký tự $:
+
+${sourcePrompt.trim()}`;
+
+  return { systemInstruction, prompt };
+}
+
+function cleanBrowserTranslationOutput(rawText: string): string {
+  return rawText
+    .replace(/```[a-zA-Z]*\n?/g, '')
+    .replace(/```/g, '')
+    .replace(/[*_`#$]+/g, '')
+    .replace(/^\s*(?:bản dịch|dịch nghĩa|tiếng việt)\s*:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 async function callBrowserGeminiText(
   systemInstruction: string,
   prompt: string
@@ -204,6 +236,22 @@ async function callBrowserSummarizeMistakesFallback(
   return { summary };
 }
 
+async function callBrowserTranslateFallback(
+  payload: TranslateQuestionRequest
+): Promise<TranslateQuestionResponse> {
+  const sourcePrompt = typeof payload?.prompt === 'string' ? payload.prompt.trim() : '';
+  if (!sourcePrompt) {
+    throw new Error('Thiếu nội dung câu hỏi cần dịch.');
+  }
+  const { systemInstruction, prompt } = buildBrowserTranslatePrompt(sourcePrompt);
+  const rawTranslation = await callBrowserGeminiText(systemInstruction, prompt);
+  const translation = cleanBrowserTranslationOutput(rawTranslation);
+  if (!translation) {
+    throw new Error('Không nhận được bản dịch hợp lệ từ Gemini AI.');
+  }
+  return { translation };
+}
+
 export async function postAiJson<TReq, TRes>(
   endpoint: string,
   payload: TReq
@@ -232,6 +280,11 @@ export async function postAiJson<TReq, TRes>(
         payload as unknown as SummarizeMistakesRequest
       )) as unknown as TRes;
     }
+    if (endpoint.endsWith('/api/ai/translate')) {
+      return (await callBrowserTranslateFallback(
+        payload as unknown as TranslateQuestionRequest
+      )) as unknown as TRes;
+    }
     throw new Error('Không thể kết nối tới máy chủ AI. Vui lòng kiểm tra kết nối mạng.');
   }
 
@@ -242,6 +295,11 @@ export async function postAiJson<TReq, TRes>(
     if (endpoint.endsWith('/api/ai/summarize-mistakes')) {
       return (await callBrowserSummarizeMistakesFallback(
         payload as unknown as SummarizeMistakesRequest
+      )) as unknown as TRes;
+    }
+    if (endpoint.endsWith('/api/ai/translate')) {
+      return (await callBrowserTranslateFallback(
+        payload as unknown as TranslateQuestionRequest
       )) as unknown as TRes;
     }
     throw new Error('Không tìm thấy dịch vụ AI trên máy chủ tĩnh.');
@@ -276,4 +334,12 @@ export async function summarizeMistakes(payload: SummarizeMistakesRequest): Prom
     payload
   );
   return res.summary;
+}
+
+export async function translateQuestionPrompt(payload: TranslateQuestionRequest): Promise<string> {
+  const res = await postAiJson<TranslateQuestionRequest, TranslateQuestionResponse>(
+    '/api/ai/translate',
+    payload
+  );
+  return res.translation;
 }

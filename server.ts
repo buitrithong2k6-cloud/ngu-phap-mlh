@@ -32,6 +32,10 @@ export interface SummarizeMistakesRequestPayload {
   wrongItems: WrongMistakeItem[];
 }
 
+export interface TranslateRequestPayload {
+  prompt: string;
+}
+
 export function resolveGeminiClient(req: Request): GoogleGenAI | null {
   const customKey = req.header('x-gemini-api-key')?.trim();
   const envKey = process.env.GEMINI_API_KEY?.trim();
@@ -125,6 +129,30 @@ Hãy phân tích ngắn gọn bằng tiếng Việt theo đúng 2 phần rõ rà
 `.trim();
 
   return { systemInstruction, prompt };
+}
+
+function buildTranslatePrompt(sourcePrompt: string): {
+  systemInstruction: string;
+  prompt: string;
+} {
+  const systemInstruction =
+    'Bạn là dịch giả chuyên dịch câu bài tập ngữ pháp tiếng Anh sang tiếng Việt tự nhiên, sát ngữ cảnh ngữ pháp. Chỉ trả về duy nhất bản dịch tiếng Việt thuần văn bản, tuyệt đối không dùng Markdown (không **, *, _, #, `), không dùng ký tự $, không giải thích thêm và không chèn nhãn mở đầu.';
+
+  const prompt = `Hãy dịch câu bài tập tiếng Anh sau sang tiếng Việt thật tự nhiên và sát ngữ cảnh ngữ pháp. Nếu câu có chỗ trống dạng {{1}}, {{2}} hoặc kèm từ gợi ý trong ngoặc như {{1}} (verb), hãy dịch mượt theo nghĩa hoàn chỉnh của câu (không giữ lại ký hiệu {{1}} hay từ gợi ý tiếng Anh trong bản dịch). Chỉ trả về duy nhất bản dịch tiếng Việt thuần văn bản, không markdown, không ký tự $:
+
+${sourcePrompt.trim()}`;
+
+  return { systemInstruction, prompt };
+}
+
+function cleanTranslationOutput(rawText: string): string {
+  return rawText
+    .replace(/```[a-zA-Z]*\n?/g, '')
+    .replace(/```/g, '')
+    .replace(/[*_`#$]+/g, '')
+    .replace(/^\s*(?:bản dịch|dịch nghĩa|tiếng việt)\s*:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function handleAiRouteError(res: Response, err: unknown, routePath: string): void {
@@ -248,6 +276,53 @@ async function startServer() {
       res.json({ summary });
     } catch (err: unknown) {
       handleAiRouteError(res, err, '/api/ai/summarize-mistakes');
+    }
+  });
+
+  app.post('/api/ai/translate', async (req: Request, res: Response) => {
+    try {
+      const ai = resolveGeminiClient(req);
+      if (!ai) {
+        res.status(401).json({
+          error: 'Chưa cấu hình Gemini API Key. Vui lòng nhập API Key cá nhân trong mục Cài đặt.',
+        });
+        return;
+      }
+
+      const body = req.body as Partial<TranslateRequestPayload> | undefined;
+      const sourcePrompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+      if (!sourcePrompt) {
+        res.status(400).json({
+          error: 'Thiếu nội dung câu hỏi cần dịch.',
+        });
+        return;
+      }
+
+      if (sourcePrompt.length > 4000) {
+        res.status(400).json({
+          error: 'Nội dung câu hỏi quá dài để dịch.',
+        });
+        return;
+      }
+
+      const { systemInstruction, prompt } = buildTranslatePrompt(sourcePrompt);
+
+      const rawTranslation = await generateWithFallback(ai, {
+        contents: prompt,
+        config: { systemInstruction },
+      });
+
+      const translation = cleanTranslationOutput(rawTranslation);
+      if (!translation) {
+        res.status(502).json({
+          error: 'Không nhận được bản dịch hợp lệ từ Gemini AI.',
+        });
+        return;
+      }
+
+      res.json({ translation });
+    } catch (err: unknown) {
+      handleAiRouteError(res, err, '/api/ai/translate');
     }
   });
 

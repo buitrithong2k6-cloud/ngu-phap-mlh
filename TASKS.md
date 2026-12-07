@@ -1,15 +1,15 @@
 # TASKS.md - GrammarMaster MLH
 
-- [x] **Setup App Foundation & Metadata** (`metadata.json`, `index.html`, `vite.config.ts`, PWA manifest & service worker)
-- [x] **Create Core Types and Data Models (`src/types/grammar.ts`)**
-- [x] **Implement Database & IndexedDB Service (`src/services/dbService.ts`)** with initial Mai Lan Hương grammar topic packs and exercises across 3 types (`mcq`, `fill_blank`, `rewrite`).
-- [x] **Implement Robust Grading Engine (`src/services/gradingEngine.ts`)** with normalization, contraction expansion, and multi-blank checking.
-- [x] **Implement Gemini 4-Layer API & Client (`server/geminiModels.ts`, `server.ts`, `src/services/apiKeyStorage.ts`, `src/services/aiClient.ts`)**
+- [x] **Setup App Foundation & Metadata** (`metadata.json`, `index.html`, `vite.config.ts`, PWA manifest & service worker with v3 cache)
+- [x] **Create Core Types and Data Models (`src/types/grammar.ts`)** with `folderTitle` support
+- [x] **Implement Database & LocalStorage / IndexedDB Services** with custom folders (`grammar_master_custom_folders`), session progress (`grammar_master_session_progress`), and bookmarks (`grammar_master_bookmarks`)
+- [x] **Implement Robust Grading Engine (`src/services/gradingEngine.ts`)** with normalization, contraction expansion, and multi-blank checking
+- [x] **Implement Gemini API Client & Server Proxy (`server.ts`, `src/services/aiClient.ts`, `FormattedAiText.tsx`)** for translation caching and mistake summarization with LaTeX/Markdown stripping
 - [x] **Build UI Components**:
-  - Dashboard & Topic List with statistics (`% Needs Review`, wrong count, correct count)
-  - Exercise Practice View supporting all 3 question types (`mcq`, `fill_blank`, `rewrite`)
-  - Layer 1 Textbook Explanation Modal / Panel
-  - Layer 2 AI Diagnostic & Q&A Assistant
-  - "Ôn tập câu sai" (Wrong answers review mode)
-  - Settings (API Key configuration, Model selection, Backup Export / Import)
-- [x] **Final Verification & Build Check** (`compile_applet`, `lint_applet`)
+  - Minimalist Header with hamburger menu (`≡`) opening `backdrop-blur-sm` floating modals
+  - Folder Management & Topic Packs grouping with soft delete fallback to "Chưa phân loại"
+  - Exercise Practice View with question grid, draft saving, read-only submitted state, and retry options
+  - Per-topic isolation (`topicId` filters: All, Wrong, Bookmarks)
+  - AI Translation toggle & End-of-quiz AI Mistake Summary
+  - Settings & Backup/Restore modals preserving navigation context
+- [x] **Final Verification & Build Check** (`compile_applet`, `lint_applet`, PWA cache bump)
