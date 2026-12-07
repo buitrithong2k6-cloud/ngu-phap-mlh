@@ -1,23 +1,110 @@
 @import "tailwindcss";
 
-@theme {
-  --font-sans: "Be Vietnam Pro", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-english: "Plus Jakarta Sans", "Be Vietnam Pro", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+/* ==========================================================================
+   Warm Paper Craft & Tactile Studio — Design Tokens (60-30-10 Semantic System)
+   ========================================================================== */
+:root {
+  /* 60% — Nền & Bề mặt (Canvas & Surfaces) */
+  --es-canvas: #F7F6F2;
+  --es-surface: #FFFFFF;
+  --es-surface-inset: #EFECE6;
+  --es-border-hairline: rgba(28, 27, 24, 0.09);
+
+  /* 30% — Chữ & Tương phản (Ink & Contrast Hierarchy) */
+  --es-ink: #1C1B18;
+  --es-ink-muted: #5C5A52;
+  --es-ink-subtle: #8C897E;
+
+  /* 10% — Nút hành động chính & Pastel chức năng (CTA & Semantic Pastels) */
+  --es-cta: #1C1B18;
+  --es-cta-fg: #F7F6F2;
+
+  --es-pastel-mint: #E3F3EA;
+  --es-pastel-mint-fg: #165B38;
+
+  --es-pastel-peach: #FDECD8;
+  --es-pastel-peach-fg: #8A450A;
+
+  --es-pastel-rose: #FCE4E6;
+  --es-pastel-rose-fg: #8E202B;
+
+  --es-pastel-lavender: #ECE8FA;
+  --es-pastel-lavender-fg: #45328A;
+
+  /* Đổ bóng mềm (Soft Paper Elevation) */
+  --es-shadow-card: 0 2px 10px -2px rgba(28, 27, 24, 0.05), 0 1px 3px rgba(28, 27, 24, 0.03);
+  --es-shadow-float: 0 16px 36px -8px rgba(28, 27, 24, 0.14), 0 4px 12px -2px rgba(28, 27, 24, 0.06);
+}
+
+@theme inline {
+  /* Typography chuẩn song ngữ Việt - Anh */
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-english: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Semantic Color Utilities (bg-es-*, text-es-*, border-es-*) */
+  --color-es-canvas: var(--es-canvas);
+  --color-es-surface: var(--es-surface);
+  --color-es-surface-inset: var(--es-surface-inset);
+  --color-es-border-hairline: var(--es-border-hairline);
+
+  --color-es-ink: var(--es-ink);
+  --color-es-ink-muted: var(--es-ink-muted);
+  --color-es-ink-subtle: var(--es-ink-subtle);
+
+  --color-es-cta: var(--es-cta);
+  --color-es-cta-fg: var(--es-cta-fg);
+
+  --color-es-pastel-mint: var(--es-pastel-mint);
+  --color-es-pastel-mint-fg: var(--es-pastel-mint-fg);
+  --color-es-pastel-peach: var(--es-pastel-peach);
+  --color-es-pastel-peach-fg: var(--es-pastel-peach-fg);
+  --color-es-pastel-rose: var(--es-pastel-rose);
+  --color-es-pastel-rose-fg: var(--es-pastel-rose-fg);
+  --color-es-pastel-lavender: var(--es-pastel-lavender);
+  --color-es-pastel-lavender-fg: var(--es-pastel-lavender-fg);
+
+  /* Soft Shadows (shadow-es-card, shadow-es-float) */
+  --shadow-es-card: var(--es-shadow-card);
+  --shadow-es-float: var(--es-shadow-float);
 }
 
 @layer base {
   html {
-    background-color: #F8FAFC;
-    color: #0F172A;
+    background-color: var(--es-canvas);
+    color: var(--es-ink);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
+  /* Tuyệt đối KHÔNG đặt padding safe-area trên thẻ body */
   body {
-    background-color: #F8FAFC;
-    color: #0F172A;
+    background-color: var(--es-canvas);
+    color: var(--es-ink);
+    font-family: var(--font-sans);
+    margin: 0;
+    padding: 0;
+  }
+}
+
+@layer utilities {
+  /* Tương tác chạm 60fps tối ưu cho Safari iPadOS & Mobile */
+  .es-pressable {
+    @apply transition-all duration-150 ease-out active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black/20;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+
+  /* Ẩn thanh cuộn cho dải chip cuộn ngang */
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
   }
 }
 

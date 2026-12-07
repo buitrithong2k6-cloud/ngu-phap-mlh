@@ -40,22 +40,22 @@ export default function QuestionNavigatorModal({
       aria-modal="true"
       aria-labelledby="question-navigator-title"
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+      className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4 animate-backdrop-in"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="bg-white border border-[#E2E8F0] rounded-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl animate-modal-in"
+        className="bg-es-surface border border-es-border-hairline rounded-t-2xl sm:rounded-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-es-float animate-modal-in pb-[env(safe-area-inset-bottom)] sm:pb-0"
       >
         {/* Modal Header */}
-        <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b border-[#E2E8F0] shrink-0">
+        <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b border-es-border-hairline shrink-0">
           <div className="min-w-0">
             <h2
               id="question-navigator-title"
-              className="text-base sm:text-lg font-bold text-slate-900 truncate"
+              className="text-base sm:text-lg font-bold text-es-ink truncate"
             >
               Danh sách câu hỏi
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5 truncate">
+            <p className="text-xs text-es-ink-subtle mt-0.5 truncate">
               {topicTitle} · {questions.length} câu
             </p>
           </div>
@@ -63,37 +63,37 @@ export default function QuestionNavigatorModal({
             type="button"
             aria-label="Đóng danh sách câu hỏi"
             onClick={onClose}
-            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition-colors active:scale-95 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-es-ink-muted hover:bg-es-surface-inset shrink-0 es-pressable"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Status Legend */}
-        <div className="px-5 sm:px-6 py-3 bg-[#F8FAFC] border-b border-[#E2E8F0] flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600 shrink-0">
+        <div className="px-5 sm:px-6 py-3 bg-es-surface-inset/75 border-b border-es-border-hairline flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-es-ink-muted shrink-0">
           <span className="inline-flex items-center gap-1.5 font-medium">
-            <span className="w-3 h-3 rounded bg-[#ECFDF5] border border-[#047857]" aria-hidden="true" />
+            <span className="w-3 h-3 rounded bg-es-pastel-mint border border-es-pastel-mint-fg/40" aria-hidden="true" />
             <span>Đúng</span>
-            <span className="font-mono tabular-nums font-semibold text-[#047857]">({correctCount})</span>
+            <span className="font-mono tabular-nums font-semibold text-es-pastel-mint-fg">({correctCount})</span>
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium">
-            <span className="w-3 h-3 rounded bg-[#FEF2F2] border border-[#B91C1C]" aria-hidden="true" />
+            <span className="w-3 h-3 rounded bg-es-pastel-rose border border-es-pastel-rose-fg/40" aria-hidden="true" />
             <span>Sai</span>
-            <span className="font-mono tabular-nums font-semibold text-[#B91C1C]">({wrongCount})</span>
+            <span className="font-mono tabular-nums font-semibold text-es-pastel-rose-fg">({wrongCount})</span>
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium">
-            <span className="w-3 h-3 rounded bg-slate-100 border border-slate-300" aria-hidden="true" />
+            <span className="w-3 h-3 rounded bg-es-surface-inset border border-es-border-hairline" aria-hidden="true" />
             <span>Chưa làm</span>
-            <span className="font-mono tabular-nums font-semibold text-slate-700">({unansweredCount})</span>
+            <span className="font-mono tabular-nums font-semibold text-es-ink">({unansweredCount})</span>
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium">
-            <span className="w-3 h-3 rounded bg-white border-2 border-[#1E40AF]" aria-hidden="true" />
+            <span className="w-3 h-3 rounded bg-es-surface border-2 border-es-cta" aria-hidden="true" />
             <span>Đang mở</span>
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium">
-            <Star className="w-3.5 h-3.5 fill-[#F59E0B] text-[#D97706]" aria-hidden="true" />
+            <Star className="w-3.5 h-3.5 fill-es-pastel-peach-fg text-es-pastel-peach-fg" aria-hidden="true" />
             <span>Đã lưu</span>
-            <span className="font-mono tabular-nums font-semibold text-[#B45309]">({bookmarkedCount})</span>
+            <span className="font-mono tabular-nums font-semibold text-es-pastel-peach-fg">({bookmarkedCount})</span>
           </span>
         </div>
 
@@ -106,17 +106,17 @@ export default function QuestionNavigatorModal({
               const isSaved = bookmarkedSet.has(question.id);
 
               let colorClasses =
-                'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200/80 hover:border-slate-300';
+                'bg-es-surface-inset text-es-ink border-es-border-hairline hover:bg-es-border-hairline/40';
               if (status === 'correct') {
                 colorClasses =
-                  'bg-[#ECFDF5] text-[#065F46] border-[#6EE7B7] hover:bg-[#D1FAE5]';
+                  'bg-es-pastel-mint text-es-pastel-mint-fg border-es-pastel-mint-fg/30 hover:brightness-95';
               } else if (status === 'wrong') {
                 colorClasses =
-                  'bg-[#FEF2F2] text-[#991B1B] border-[#FCA5A5] hover:bg-[#FEE2E2]';
+                  'bg-es-pastel-rose text-es-pastel-rose-fg border-es-pastel-rose-fg/30 hover:brightness-95';
               }
 
               const currentClasses = isCurrent
-                ? 'border-2 border-[#1E40AF] ring-2 ring-[#1E40AF]/25 font-bold shadow-xs'
+                ? 'border-2 border-es-cta ring-2 ring-es-cta/20 font-bold shadow-es-card'
                 : 'border font-semibold';
 
               const statusLabel =
@@ -133,12 +133,12 @@ export default function QuestionNavigatorModal({
                   aria-label={`Câu ${idx + 1}, ${statusLabel}${isCurrent ? ', đang mở' : ''}${isSaved ? ', đã lưu' : ''}`}
                   aria-current={isCurrent ? 'step' : undefined}
                   onClick={() => onSelectQuestion(idx)}
-                  className={`relative min-h-[44px] rounded-xl font-mono tabular-nums text-sm inline-flex items-center justify-center transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-1 cursor-pointer ${colorClasses} ${currentClasses}`}
+                  className={`relative min-h-[44px] rounded-xl font-mono tabular-nums text-sm inline-flex items-center justify-center cursor-pointer es-pressable ${colorClasses} ${currentClasses}`}
                 >
                   <span>{idx + 1}</span>
                   {isSaved && (
                     <Star
-                      className="w-3 h-3 fill-[#F59E0B] text-[#D97706] absolute top-1 right-1 pointer-events-none"
+                      className="w-3 h-3 fill-es-pastel-peach-fg text-es-pastel-peach-fg absolute top-1 right-1 pointer-events-none"
                       aria-hidden="true"
                     />
                   )}

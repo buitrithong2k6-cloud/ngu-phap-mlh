@@ -10,3 +10,12 @@
 
 3. **All Gemini API responses must pass through `FormattedAiText`**:
    - Mọi phản hồi, văn bản sinh ra từ Gemini API (dịch nghĩa, tóm tắt lỗi sai, giải thích) bắt buộc phải đi qua `FormattedAiText` để lọc sạch ký tự `$` (LaTeX) và các ký tự Markdown thô (`###`, `**`, `\rightarrow`) trước khi render ra giao diện.
+
+4. **Mandatory DESIGN.md Compliance**:
+   - Mọi giao diện/component mới bắt buộc tuân thủ `DESIGN.md` (dùng biến `--es-*`, không dùng `border-black`, không đặt safe-area padding lên thẻ `body`, vùng chạm tối thiểu `44px`, tuân thủ thang `z-index`).
+
+5. **Mobile Practice Bottom Anchored Bar Structure**:
+   - Duy trì cấu trúc thanh neo đáy màn hình Làm bài gồm đủ 4 vùng (`←`, `Làm lại câu sai`, `Làm lại tất cả`, `Câu tiếp →`) để không làm phình phần đầu trang trên mobile.
+
+6. **Administrative Action Grouping via `⋮` Menu**:
+   - Mọi nhóm từ 2–3 nút thao tác quản trị (Thư mục, Bài tập con) bắt buộc gom vào nút `⋮` (`44x44px`) mở menu nổi làm mờ nền (`z-[900] bg-[#1C1B18]/35 backdrop-blur-sm`), không dàn trải thành nhiều hàng nút trên màn hình mobile.

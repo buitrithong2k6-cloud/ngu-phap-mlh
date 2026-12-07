@@ -1,15 +1,22 @@
 # TASKS.md - GrammarMaster MLH
 
-- [x] **Setup App Foundation & Metadata** (`metadata.json`, `index.html`, `vite.config.ts`, PWA manifest & service worker with v3 cache)
+- [x] **Setup App Foundation & Metadata** (`metadata.json`, `index.html`, `vite.config.ts`, PWA manifest & service worker with v5 cache)
 - [x] **Create Core Types and Data Models (`src/types/grammar.ts`)** with `folderTitle` support
 - [x] **Implement Database & LocalStorage / IndexedDB Services** with custom folders (`grammar_master_custom_folders`), session progress (`grammar_master_session_progress`), and bookmarks (`grammar_master_bookmarks`)
 - [x] **Implement Robust Grading Engine (`src/services/gradingEngine.ts`)** with normalization, contraction expansion, and multi-blank checking
 - [x] **Implement Gemini API Client & Server Proxy (`server.ts`, `src/services/aiClient.ts`, `FormattedAiText.tsx`)** for translation caching and mistake summarization with LaTeX/Markdown stripping
-- [x] **Build UI Components**:
+- [x] **Design System & Tokens (`DESIGN.md`, `index.html`, `src/index.css`)**: Implemented "Warm Paper Craft & Tactile Studio" with 60-30-10 CSS variables (`--es-*`), bilingual fonts (`Plus Jakarta Sans` + `JetBrains Mono`), `.es-pressable`, and `z-index` stacking scale.
+- [x] **Build UI Components & Warm Paper Craft Overhaul**:
   - Minimalist Header with hamburger menu (`≡`) opening `backdrop-blur-sm` floating modals
   - Folder Management & Topic Packs grouping with soft delete fallback to "Chưa phân loại"
   - Exercise Practice View with question grid, draft saving, read-only submitted state, and retry options
   - Per-topic isolation (`topicId` filters: All, Wrong, Bookmarks)
   - AI Translation toggle & End-of-quiz AI Mistake Summary
   - Settings & Backup/Restore modals preserving navigation context
-- [x] **Final Verification & Build Check** (`compile_applet`, `lint_applet`, PWA cache bump)
+- [x] **Mobile Practice & Home Minimalist Layout Optimization**:
+  - Gom thao tác Thư mục & Bài tập con vào menu nổi `⋮` (`z-[900]`)
+  - Horizontal filter chip bar, condensed progress line, separated question navigation cluster, and 4-zone anchored bottom action bar (`←`, `Làm lại câu sai`, `Làm lại tất cả`, `Câu tiếp →`) with 2-step confirmations.
+  - Đưa nút `Dịch` lên góc thẻ câu hỏi ngay cạnh nút Ngôi sao
+  - Gộp khung Kết quả & Giải thích giáo trình vào 1 thẻ header duy nhất kèm tự động tách dòng sạch sẽ cho câu nhiều ô trống
+  - Dọn sạch chi tiết thừa ở đáy mobile (ẩn Enter hint trên mobile/tablet và ẩn footer trong màn hình Làm bài)
+- [x] **PWA Cache Upgrade to `v5`** (`public/service-worker.js` with `grammar-master-mlh-v5`) and documentation synchronization (`SPEC.md`, `TASKS.md`, `CHANGELOG.md`, `AGENTS.md`).

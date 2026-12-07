@@ -3,29 +3,50 @@
 ## 1. Overview
 Grammar Master MLH is a progressive web application (PWA) designed for mastering English grammar based on Mai Lan Hương curriculum and AI-powered learning enhancements. It supports multiple exercise formats (Multiple Choice, Fill-in-the-Blank, Sentence Rewrite), folder hierarchy organization, per-topic session isolation, AI translation, AI mistake summarization, and offline support.
 
-## 2. Architecture & Key Features
+## 2. Design System & Visual Philosophy (`DESIGN.md`)
+- **Theme**: "Warm Paper Craft & Tactile Studio" focusing on high contrast, warm paper textures (`--es-canvas`, `--es-surface`, `--es-surface-inset`), and 60-30-10 semantic color hierarchy via CSS variables (`--es-*`).
+- **Typography**: Bilingual font pairing with `--font-sans` (`Plus Jakarta Sans`) for UI/learning texts and `--font-mono` (`JetBrains Mono` with `tabular-nums`) for counters, percentages, and indices.
+- **Interactions & Accessibility**: `.es-pressable` for immediate tactile feedback (`active:scale-[0.98]`), minimum touch targets of `44x44px`, and strict adherence to iOS/iPadOS safe-area rules (avoiding padding on `body`).
+- **Layering Scale (`z-index`)**: Strict 6-tier stacking order: Header (`z-40`) < Floating (`z-[60]`) < Bottom Sheet (`z-[700]`) < AI Drawer (`z-[800]`) < Popover (`z-[900]`) < System Modal (`z-[1000]`).
 
-### 2.1. Folder Hierarchy (Phân cấp Thư mục)
+## 3. Architecture & Key Features
+
+### 3.1. Folder Hierarchy (Phân cấp Thư mục) & Minimalist Home UI
 - **Data Model**: `TopicPack` includes an optional `folderTitle?: string` field to group related topic packs.
 - **Custom Folders**: Managed via `localStorage` under `grammar_master_custom_folders` (storing an array of user-created empty folder titles).
 - **Folder Deletion**: Deleting a folder only removes the folder wrapper (soft delete); associated topic packs are automatically reassigned to `"Chưa phân loại"` (Unclassified).
+- **Home & Folder Minimalism**: 
+  - Trang chủ lược bỏ mô tả phụ dài và chữ thừa "Mở thư mục →" (chạm toàn bộ thẻ để mở).
+  - Màn hình Thư mục gom 3 nút thao tác (`+ Nạp chuyên đề JSON`, `Đổi tên thư mục`, `Xóa thư mục`) vào 1 nút menu ba chấm dọc `⋮` (`44x44px`) đặt sát bên phải tiêu đề thư mục; mở menu nổi nền làm mờ `z-[900] bg-[#1C1B18]/35 backdrop-blur-sm`.
+  - Thẻ bài tập con rút gọn còn 3 tầng dọc, gom `Chuyển thư mục`, `Đổi tên`, `Xóa` vào 1 nút `⋮` góc trên bên phải (chặn nổi bọt `e.stopPropagation()`) và bỏ dòng "Mở bài luyện tập →".
 
-### 2.2. Topic-Level Isolation & Session Management (`topicId`)
+### 3.2. Topic-Level Isolation & Session Management (`topicId`)
 - **Session Progress**: Saved per topic in `grammar_master_session_progress` (stores current question index, answers draft, submission status).
 - **Bookmarks**: Saved per topic/question in `grammar_master_bookmarks` (`topicId` -> array of bookmarked question indices).
 - **Filtering & Retrying**: Inside each topic practice view, users can filter questions by `Tất cả` (All), `Câu sai` (Wrong), or `Đã lưu` (Bookmarks). Retrying is isolated (`Làm lại câu sai` or `Làm lại tất cả`).
 
-### 2.3. Read-Only State for Submitted Questions
+### 3.3. Practice View & Mobile Layout Optimization
+- **Filter Chips Bar**: Horizontal scrolling single row (`overflow-x-auto no-scrollbar`) for `Tất cả` / `Câu sai` / `Đã lưu`.
+- **Progress & Navigation**: Progress bar condensed into a single horizontal line above a thin bar; question navigation cluster `[ ← | ⊞ Câu X/Y ▾ | → ]` separated into a balanced row.
+- **Top Card Actions**: Nút **`Dịch`** (kèm icon ngôn ngữ, nền `--es-pastel-lavender` chữ `--es-pastel-lavender-fg` khi bật, nền `--es-surface-inset` khi tắt) đặt ngang hàng ngay bên trái nút **Ngôi sao (Bookmark)** ở góc trên bên phải thẻ câu hỏi.
+- **Merged Curriculum Explanation & Auto-Line Breaks**: Gộp trạng thái Đúng/Sai (`✓ Chính xác` / `✕ Chưa chính xác`) vào ngay header thẻ Giải thích giáo trình (xóa hộp thông báo rời phía trên); tự động ngắt dòng sạch sẽ trước các mốc `Ô (2):`, `Ô (3):`, `Ô (4):`, `Câu 2`.
+- **Clean Bottom & Desktop Enter Hint**: Dòng gợi ý `"Nhấn Enter để sang câu tiếp theo"` được ẩn trên mobile/tablet (`hidden md:flex`), và chân trang bản quyền được ẩn khi đang ở bên trong màn hình Làm bài để thanh công cụ neo đáy không bị hở khoảng trắng thừa.
+- **Bottom Anchored Action Bar (`z-[60] pb-[env(safe-area-inset-bottom)]`)**: Contains 4 distinct zones:
+  1. Back button (`←`)
+  2. Compact dual icon buttons in the center (`Làm lại câu sai` with `--es-pastel-rose` tone and `Làm lại tất cả` with `--es-surface-inset`, both featuring 2-step confirmation)
+  3. Concise primary button **`Câu tiếp →`**.
+
+### 3.4. Read-Only State for Submitted Questions
 - Once a question is submitted and checked, navigating back to it sets the state to **Read-only**:
   - Preserves selected/entered user answers.
   - Highlights correct/incorrect borders and status icons.
-  - Displays curriculum textbook explanation panel.
+  - Displays curriculum textbook explanation panel with merged result header.
 
-### 2.4. AI-Powered Features & Formatting (`FormattedAiText`)
+### 3.5. AI-Powered Features & Formatting (`FormattedAiText`)
 - **Sentence-level Translation**: Provided via JSON metadata or fetched via `/api/ai/translate` and permanently cached in `grammar_master_translations`.
 - **Mistake Summarization**: Analyzes overall performance and common mistakes via `/api/ai/summarize-mistakes` at the end of a topic quiz.
 - **LaTeX/Markdown Sanitization (`FormattedAiText.tsx`)**: Strips raw markdown (`###`, `**`), LaTeX math symbols (`$`), and arrow tokens (`\rightarrow`) to ensure clean rendering in UI.
 
-### 2.5. Minimalist Header & Backdrop Blur Modals
+### 3.6. Minimalist Header & Backdrop Blur Modals
 - **Header Layout**: Minimalist design featuring app title + hamburger menu (`≡`) button.
 - **Floating Modals**: Clicking the menu opens a `backdrop-blur-sm` blurred modal overlay for AI Settings, API Key configuration, and Data Backup/Restore. Closing the modal preserves the exact practice context and question position.

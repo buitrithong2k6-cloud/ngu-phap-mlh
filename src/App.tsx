@@ -5,11 +5,11 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo, Fragment } from 'react';
 import {
-  BookOpen, CheckCircle2, XCircle, Settings, Download, Upload,
-  ShieldCheck, ArrowRight, RotateCcw, Send, Check,
+  CheckCircle2, XCircle, Settings, Download, Upload,
+  ShieldCheck, ArrowRight, RotateCcw, RefreshCw, Send, Check,
   Menu, X, MessageSquareText, ArrowLeft, ChevronDown,
   Folder, FolderOpen, FolderPlus, Pencil, Trash2, FolderInput,
-  LayoutGrid, Star, ClipboardCheck, Languages
+  LayoutGrid, Star, ClipboardCheck, Languages, MoreVertical
 } from 'lucide-react';
 import type {
   AttemptStatus,
@@ -65,6 +65,20 @@ import FormattedAiText from './components/FormattedAiText';
 import QuestionNavigatorModal from './components/QuestionNavigatorModal';
 import ResetTopicModal from './components/ResetTopicModal';
 import PracticeCompletionSummary from './components/PracticeCompletionSummary';
+
+function formatStaticExplanation(raw: string): string[] {
+  if (!raw) return [];
+  const normalized = raw
+    .replace(/\r\n/g, '\n')
+    .replace(
+      /([^\n\s])\s*(?=(?:Ô\s*\((?:[2-9]|[1-9]\d+)\)\s*:|Câu\s+(?:[2-9]|[1-9]\d+)(?:\s*:|\b)))/g,
+      '$1\n'
+    );
+  return normalized
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
 
 export default function App() {
   const [topics, setTopics] = useState<TopicPack[]>([]);
@@ -143,6 +157,8 @@ export default function App() {
   const [renameTopicInput, setRenameTopicInput] = useState('');
   const [renameTopicError, setRenameTopicError] = useState('');
   const [deletingTopic, setDeletingTopic] = useState<TopicPack | null>(null);
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [topicMenuTarget, setTopicMenuTarget] = useState<TopicPack | null>(null);
 
   // Floating tools menu & floating tool modals
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
@@ -180,6 +196,10 @@ export default function App() {
           setActiveToolModal(null);
         } else if (toolsMenuOpen) {
           setToolsMenuOpen(false);
+        } else if (folderMenuOpen) {
+          setFolderMenuOpen(false);
+        } else if (topicMenuTarget) {
+          setTopicMenuTarget(null);
         }
       }
     };
@@ -188,7 +208,15 @@ export default function App() {
     return () => {
       window.removeEventListener('keydown', handleEscape);
     };
-  }, [toolsMenuOpen, activeToolModal, showNavigatorModal, showResetConfirmModal, showResetWrongConfirmModal]);
+  }, [
+    toolsMenuOpen,
+    activeToolModal,
+    showNavigatorModal,
+    showResetConfirmModal,
+    showResetWrongConfirmModal,
+    folderMenuOpen,
+    topicMenuTarget,
+  ]);
 
   void folderRevision;
   const topicMetrics: TopicMetric[] = computeTopicMetrics(topics, attempts);
@@ -945,6 +973,8 @@ export default function App() {
     showNavigatorModal ||
     showResetConfirmModal ||
     showResetWrongConfirmModal ||
+    folderMenuOpen ||
+    Boolean(topicMenuTarget) ||
     Boolean(renamingFolder) ||
     Boolean(deletingFolder) ||
     Boolean(movingTopic) ||
@@ -1002,46 +1032,31 @@ export default function App() {
 
   const isRootHome = activeTab === 'dashboard' && !activeFolderMetric;
 
-  const renderTranslationToggle = () => {
-    if (!currentQuestion) return null;
+  const renderTranslationPanel = () => {
+    if (!currentQuestion || !showTranslation) return null;
     return (
-      <div className="space-y-2.5 pt-1">
-        <button
-          type="button"
-          aria-expanded={showTranslation}
-          onClick={handleToggleTranslation}
-          className={`min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
-            showTranslation
-              ? 'border-[#BFDBFE] bg-[#EFF6FF] text-[#1E40AF]'
-              : 'border-[#E2E8F0] bg-[#F8FAFC] hover:bg-slate-100 hover:border-slate-300 text-slate-600'
-          }`}
-        >
-          <Languages className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span>{showTranslation ? 'Dịch nghĩa ▴' : 'Dịch nghĩa ▾'}</span>
-        </button>
-
-        {showTranslation && (
-          <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] px-4 py-3 text-sm text-slate-700 leading-relaxed">
-            {translationLoading ? (
-              <div className="flex items-center gap-2 text-xs text-slate-500" aria-busy="true">
-                <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-[#1E40AF] border-t-transparent animate-spin shrink-0" />
-                <span>Đang dịch nghĩa câu hỏi...</span>
-              </div>
-            ) : translationError ? (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs text-[#B91C1C]">{translationError}</span>
-                <button
-                  type="button"
-                  onClick={() => void fetchAndCacheTranslation(currentQuestion)}
-                  className="text-xs font-semibold text-[#1E40AF] hover:underline"
-                >
-                  Thử lại
-                </button>
-              </div>
-            ) : (
-              <p className="text-sm text-slate-700 leading-relaxed">{translationText}</p>
-            )}
+      <div className="rounded-2xl bg-es-pastel-lavender/75 border border-es-pastel-lavender-fg/15 px-4 py-3 text-sm text-es-ink leading-relaxed animate-modal-in">
+        {translationLoading ? (
+          <div
+            className="flex items-center gap-2 text-xs font-medium text-es-pastel-lavender-fg"
+            aria-busy="true"
+          >
+            <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-es-pastel-lavender-fg border-t-transparent animate-spin shrink-0" />
+            <span>Đang dịch nghĩa câu hỏi...</span>
           </div>
+        ) : translationError ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-es-pastel-rose-fg">{translationError}</span>
+            <button
+              type="button"
+              onClick={() => void fetchAndCacheTranslation(currentQuestion)}
+              className="text-xs font-semibold text-es-pastel-lavender-fg hover:underline es-pressable"
+            >
+              Thử lại
+            </button>
+          </div>
+        ) : (
+          <FormattedAiText content={translationText} className="text-es-ink" />
         )}
       </div>
     );
@@ -1079,21 +1094,21 @@ export default function App() {
           className="inline-flex items-center align-middle mx-1.5 my-1"
         >
           <span
-            className={`inline-flex items-center rounded-lg border overflow-hidden transition-colors duration-150 ${
+            className={`inline-flex items-center rounded-xl border overflow-hidden transition-colors duration-150 ${
               isBlankCorrect === true
-                ? 'border-[#047857] bg-[#ECFDF5]'
+                ? 'border-es-pastel-mint-fg/40 bg-es-pastel-mint'
                 : isBlankCorrect === false
-                ? 'border-[#B91C1C] bg-[#FEF2F2]'
-                : 'border-slate-300 bg-white focus-within:border-[#1E40AF] focus-within:ring-2 focus-within:ring-[#1E40AF]/20'
+                ? 'border-es-pastel-rose-fg/40 bg-es-pastel-rose'
+                : 'border-es-border-hairline bg-es-surface-inset/65 focus-within:bg-es-surface focus-within:border-es-cta focus-within:ring-2 focus-within:ring-es-cta/15'
             }`}
           >
             <span
-              className={`font-mono text-xs font-semibold px-2.5 min-h-[44px] inline-flex items-center select-none border-r ${
+              className={`font-mono tabular-nums text-xs font-semibold px-2.5 min-h-[44px] inline-flex items-center select-none border-r ${
                 isBlankCorrect === true
-                  ? 'bg-[#047857] text-white border-[#047857]'
+                  ? 'bg-es-pastel-mint-fg text-es-surface border-es-pastel-mint-fg'
                   : isBlankCorrect === false
-                  ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
-                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                  ? 'bg-es-pastel-rose-fg text-es-surface border-es-pastel-rose-fg'
+                  : 'bg-es-surface-inset text-es-ink-muted border-es-border-hairline'
               }`}
             >
               {blankNum}
@@ -1115,19 +1130,19 @@ export default function App() {
               style={{ width: `${Math.max(11, val.length + 3)}ch` }}
               className={`font-english text-base font-medium min-h-[44px] max-w-[260px] px-3 bg-transparent focus:outline-none ${
                 isBlankCorrect === true
-                  ? 'text-[#047857]'
+                  ? 'text-es-pastel-mint-fg'
                   : isBlankCorrect === false
-                  ? 'text-[#B91C1C]'
-                  : 'text-slate-900 placeholder:text-slate-400'
+                  ? 'text-es-pastel-rose-fg'
+                  : 'text-es-ink placeholder:text-es-ink-subtle'
               }`}
             />
             {isBlankCorrect === true && (
-              <span className="pr-2.5 text-[#047857]" aria-label="Đúng">
+              <span className="pr-2.5 text-es-pastel-mint-fg" aria-label="Đúng">
                 <CheckCircle2 className="w-4 h-4" />
               </span>
             )}
             {isBlankCorrect === false && (
-              <span className="pr-2.5 text-[#B91C1C]" aria-label="Sai">
+              <span className="pr-2.5 text-es-pastel-rose-fg" aria-label="Sai">
                 <XCircle className="w-4 h-4" />
               </span>
             )}
@@ -1140,11 +1155,11 @@ export default function App() {
 
     return (
       <div className="space-y-4">
-        <div className="font-english text-lg sm:text-[19px] leading-[2.4] text-slate-900">
+        <div className="font-english text-lg sm:text-[19px] leading-[2.35] text-es-ink">
           {inlineNodes}
         </div>
 
-        {renderTranslationToggle()}
+        {renderTranslationPanel()}
 
         {unreferencedBlanks.length > 0 && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
@@ -1154,15 +1169,23 @@ export default function App() {
               return (
                 <div
                   key={b.index}
-                  className={`flex items-center rounded-lg border overflow-hidden ${
+                  className={`flex items-center rounded-xl border overflow-hidden transition-colors duration-150 ${
                     isBlankCorrect === true
-                      ? 'border-[#047857] bg-[#ECFDF5]'
+                      ? 'border-es-pastel-mint-fg/40 bg-es-pastel-mint'
                       : isBlankCorrect === false
-                      ? 'border-[#B91C1C] bg-[#FEF2F2]'
-                      : 'border-slate-300 bg-white focus-within:border-[#1E40AF] focus-within:ring-2 focus-within:ring-[#1E40AF]/20'
+                      ? 'border-es-pastel-rose-fg/40 bg-es-pastel-rose'
+                      : 'border-es-border-hairline bg-es-surface-inset/65 focus-within:bg-es-surface focus-within:border-es-cta focus-within:ring-2 focus-within:ring-es-cta/15'
                   }`}
                 >
-                  <span className="font-mono text-xs font-semibold px-3 min-h-[44px] inline-flex items-center bg-slate-100 text-slate-700 border-r border-slate-200">
+                  <span
+                    className={`font-mono tabular-nums text-xs font-semibold px-3 min-h-[44px] inline-flex items-center border-r ${
+                      isBlankCorrect === true
+                        ? 'bg-es-pastel-mint-fg text-es-surface border-es-pastel-mint-fg'
+                        : isBlankCorrect === false
+                        ? 'bg-es-pastel-rose-fg text-es-surface border-es-pastel-rose-fg'
+                        : 'bg-es-surface-inset text-es-ink-muted border-es-border-hairline'
+                    }`}
+                  >
                     {b.index}
                   </span>
                   <input
@@ -1179,7 +1202,13 @@ export default function App() {
                       setUserAnswerFill(next);
                       updateDraftForCurrentQuestion(next);
                     }}
-                    className="flex-1 min-h-[44px] px-3 font-english text-base bg-transparent focus:outline-none text-slate-900"
+                    className={`flex-1 min-h-[44px] px-3 font-english text-base bg-transparent focus:outline-none ${
+                      isBlankCorrect === true
+                        ? 'text-es-pastel-mint-fg'
+                        : isBlankCorrect === false
+                        ? 'text-es-pastel-rose-fg'
+                        : 'text-es-ink placeholder:text-es-ink-subtle'
+                    }`}
                   />
                 </div>
               );
@@ -1191,9 +1220,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col font-sans">
+    <div className="min-h-[100dvh] flex flex-col font-sans bg-es-canvas text-es-ink">
       {/* Top Bar: Clean 2-Zone Header (Brand Left · Floating Tools Menu ≡ Right) */}
-      <header className="bg-white/95 backdrop-blur-sm border-b border-[#E2E8F0] sticky top-0 z-40">
+      <header className="bg-es-canvas/90 backdrop-blur-md border-b border-es-border-hairline sticky top-0 z-40 pt-[env(safe-area-inset-top)]">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4">
           {/* Left Zone: Compact App Name */}
           <div className="flex items-center justify-start min-w-0">
@@ -1203,8 +1232,10 @@ export default function App() {
                 setSelectedFolder(null);
                 setActiveTab('dashboard');
                 setToolsMenuOpen(false);
+                setFolderMenuOpen(false);
+                setTopicMenuTarget(null);
               }}
-              className="text-sm sm:text-base font-bold tracking-tight text-slate-900 hover:text-[#1E40AF] transition-colors duration-150 whitespace-nowrap shrink-0 min-h-[44px] inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] rounded-md"
+              className="font-sans text-base sm:text-lg font-bold tracking-tight text-es-ink hover:opacity-75 whitespace-nowrap shrink-0 min-h-[44px] px-1 inline-flex items-center rounded-xl es-pressable"
             >
               GrammarMaster
             </button>
@@ -1218,10 +1249,10 @@ export default function App() {
               aria-haspopup="menu"
               aria-expanded={toolsMenuOpen}
               onClick={() => setToolsMenuOpen((prev) => !prev)}
-              className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
+              className={`min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl es-pressable ${
                 toolsMenuOpen
-                  ? 'bg-[#EFF6FF] text-[#1E40AF]'
-                  : 'text-slate-700 hover:bg-slate-100'
+                  ? 'bg-es-surface-inset text-es-ink border border-es-border-hairline'
+                  : 'text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset/80'
               }`}
             >
               {toolsMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -1230,20 +1261,20 @@ export default function App() {
         </div>
       </header>
 
-      {/* Floating Tools Menu with Subtle Blurred Backdrop */}
+      {/* Floating Tools Menu with Blurred Backdrop (z-[1000]) */}
       {toolsMenuOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/25 backdrop-blur-[2px] animate-backdrop-in"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm animate-backdrop-in"
           onClick={() => setToolsMenuOpen(false)}
         >
-          <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-16 sm:pt-[70px] flex justify-end">
+          <div className="max-w-6xl mx-auto px-3 sm:px-6 pt-16 sm:pt-[72px] flex justify-end">
             <div
               role="menu"
               aria-label="Công cụ ứng dụng"
               onClick={(e) => e.stopPropagation()}
-              className="w-72 rounded-2xl bg-white border border-[#E2E8F0] shadow-2xl p-2 space-y-1 animate-modal-in"
+              className="w-72 rounded-2xl bg-es-surface border border-es-border-hairline shadow-es-float p-2 space-y-1 animate-modal-in"
             >
-              <div className="px-3 py-1.5 text-xs font-semibold text-slate-400">
+              <div className="px-3 py-1.5 text-xs font-semibold text-es-ink-subtle">
                 Công cụ &amp; Thiết lập
               </div>
               <button
@@ -1254,14 +1285,14 @@ export default function App() {
                   setToolsMenuOpen(false);
                   setActiveToolModal('settings');
                 }}
-                className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-slate-800 hover:bg-[#EFF6FF] hover:text-[#1E40AF] flex items-center gap-3 transition-colors duration-150"
+                className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-es-ink hover:bg-es-surface-inset flex items-center gap-3 es-pressable"
               >
-                <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 inline-flex items-center justify-center shrink-0">
+                <span className="w-9 h-9 rounded-xl bg-es-pastel-lavender text-es-pastel-lavender-fg inline-flex items-center justify-center shrink-0">
                   <Settings className="w-4 h-4" />
                 </span>
                 <div className="min-w-0">
-                  <p className="font-semibold text-sm leading-tight">Cài đặt AI</p>
-                  <p className="text-xs text-slate-500 mt-0.5 truncate">API Key &amp; Model</p>
+                  <p className="font-semibold text-sm text-es-ink leading-tight">Cài đặt AI</p>
+                  <p className="text-xs text-es-ink-subtle mt-0.5 truncate">API Key &amp; Model</p>
                 </div>
               </button>
 
@@ -1274,14 +1305,14 @@ export default function App() {
                   setToolsMenuOpen(false);
                   setActiveToolModal('backup');
                 }}
-                className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-slate-800 hover:bg-[#EFF6FF] hover:text-[#1E40AF] flex items-center gap-3 transition-colors duration-150"
+                className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-es-ink hover:bg-es-surface-inset flex items-center gap-3 es-pressable"
               >
-                <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-600 inline-flex items-center justify-center shrink-0">
+                <span className="w-9 h-9 rounded-xl bg-es-surface-inset text-es-ink-muted inline-flex items-center justify-center shrink-0">
                   <Download className="w-4 h-4" />
                 </span>
                 <div className="min-w-0">
-                  <p className="font-semibold text-sm leading-tight">Sao lưu &amp; Phục hồi</p>
-                  <p className="text-xs text-slate-500 mt-0.5 truncate">Xuất / Nhập JSON &amp; Nạp bộ đề</p>
+                  <p className="font-semibold text-sm text-es-ink leading-tight">Sao lưu &amp; Phục hồi</p>
+                  <p className="text-xs text-es-ink-subtle mt-0.5 truncate">Xuất / Nhập JSON &amp; Nạp bộ đề</p>
                 </div>
               </button>
             </div>
@@ -1292,52 +1323,56 @@ export default function App() {
       {/* Main Content */}
       <main
         className={`flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 ${
-          isRootHome ? 'py-6 sm:py-8' : 'py-4 sm:py-6'
+          activeTab === 'practice'
+            ? 'flex flex-col pt-4 pb-0 sm:pt-6 sm:pb-4'
+            : isRootHome
+            ? 'py-6 sm:py-8'
+            : 'py-4 sm:py-6'
         }`}
       >
         {activeTab === 'dashboard' && (
-          <div className="space-y-5">
+          <div className="space-y-6">
             {/* Compact Top Intro + Overview Strip: ONLY visible on root Home (Folder List) */}
             {!activeFolderMetric && (
-              <div className="space-y-3">
+              <div className="space-y-3.5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 text-balance">
+                  <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-es-ink text-balance">
                     Luyện Ngữ Pháp Tiếng Anh — Mai Lan Hương
                   </h1>
                   {persistStatus === true && (
-                    <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#047857] shrink-0">
+                    <div className="inline-flex items-center gap-1.5 text-xs font-medium text-es-pastel-mint-fg shrink-0">
                       <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                       <span>Đã bật lưu trữ bền vững offline</span>
                     </div>
                   )}
                 </div>
 
-                {/* Compact 2-Column Overview Bar */}
-                <div className="bg-white border border-[#E2E8F0] rounded-xl px-4 py-3 grid grid-cols-2 lg:grid-cols-4 gap-x-5 gap-y-2">
-                  <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-slate-100 pb-1.5 lg:pb-0 lg:border-r lg:pr-5">
-                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Tổng câu</span>
-                    <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-slate-900">
+                {/* Compact Overview Strip (Warm Paper Craft Surface) */}
+                <div className="bg-es-surface border border-es-border-hairline rounded-2xl shadow-es-card px-4 sm:px-5 py-3.5 grid grid-cols-2 lg:grid-cols-4 gap-x-5 gap-y-2.5">
+                  <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-es-border-hairline pb-2 lg:pb-0 lg:border-r lg:pr-5">
+                    <span className="text-xs font-medium text-es-ink-muted whitespace-nowrap">Tổng câu</span>
+                    <span className="font-mono tabular-nums text-base sm:text-lg font-semibold text-es-ink">
                       {totalQuestionsAll}
                     </span>
                   </div>
 
-                  <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-slate-100 pb-1.5 lg:pb-0 lg:border-r lg:pr-5">
-                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Đã đúng</span>
-                    <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#047857]">
+                  <div className="flex items-baseline justify-between gap-2 border-b lg:border-b-0 border-es-border-hairline pb-2 lg:pb-0 lg:border-r lg:pr-5">
+                    <span className="text-xs font-medium text-es-ink-muted whitespace-nowrap">Đã đúng</span>
+                    <span className="font-mono tabular-nums text-base sm:text-lg font-semibold text-es-pastel-mint-fg">
                       {totalCorrectAll}
                     </span>
                   </div>
 
-                  <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0 lg:border-r lg:pr-5">
-                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Cần ôn</span>
-                    <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#B91C1C]">
+                  <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0 lg:border-r border-es-border-hairline lg:pr-5">
+                    <span className="text-xs font-medium text-es-ink-muted whitespace-nowrap">Cần ôn</span>
+                    <span className="font-mono tabular-nums text-base sm:text-lg font-semibold text-es-pastel-rose-fg">
                       {totalWrongAll}
                     </span>
                   </div>
 
                   <div className="flex items-baseline justify-between gap-2 pt-0.5 lg:pt-0">
-                    <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Tiến độ</span>
-                    <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[#1E40AF]">
+                    <span className="text-xs font-medium text-es-ink-muted whitespace-nowrap">Tiến độ</span>
+                    <span className="font-mono tabular-nums text-base sm:text-lg font-semibold text-es-ink">
                       {totalQuestionsAll > 0 ? Math.round((totalAnsweredAll / totalQuestionsAll) * 100) : 0}%
                     </span>
                   </div>
@@ -1349,14 +1384,9 @@ export default function App() {
             {!activeFolderMetric ? (
               <section className="space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                      Danh sách thư mục chuyên đề
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Ưu tiên thư mục cần ôn lên trên · Chạm vào thư mục để mở các bài tập con
-                    </p>
-                  </div>
+                  <h2 className="text-base sm:text-lg font-bold tracking-tight text-es-ink">
+                    Danh sách thư mục chuyên đề
+                  </h2>
                   <div className="flex items-center gap-2.5 shrink-0">
                     <button
                       type="button"
@@ -1366,7 +1396,7 @@ export default function App() {
                         setTopicImportMessage('');
                         setShowTopicModal(true);
                       }}
-                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-xs sm:text-sm font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.98] shadow-sm min-h-[44px]"
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-xs sm:text-sm font-semibold whitespace-nowrap shadow-es-card min-h-[44px] es-pressable"
                     >
                       <Upload className="w-4 h-4 shrink-0" />
                       <span>+ Nạp chuyên đề JSON</span>
@@ -1378,9 +1408,9 @@ export default function App() {
                         setCreateFolderError('');
                         setShowCreateFolderModal(true);
                       }}
-                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs sm:text-sm font-semibold whitespace-nowrap transition-all duration-150 active:scale-[0.98] min-h-[44px]"
+                      className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl bg-es-surface hover:bg-es-surface-inset border border-es-border-hairline text-es-ink text-xs sm:text-sm font-semibold whitespace-nowrap min-h-[44px] es-pressable"
                     >
-                      <FolderPlus className="w-4 h-4 shrink-0 text-[#1E40AF]" />
+                      <FolderPlus className="w-4 h-4 shrink-0 text-es-ink-muted" />
                       <span>+ Tạo thư mục</span>
                     </button>
                   </div>
@@ -1395,21 +1425,13 @@ export default function App() {
                       folder.totalQuestions > 0 ? (folder.wrongCount / folder.totalQuestions) * 100 : 0;
                     const folderKey = `${folder.isUncategorized ? 'uncat' : 'named'}::${folder.folderTitle}`;
 
-                    const leftBorderClass = isEmptyFolder
-                      ? 'border-l-[#94A3B8]'
+                    const priorityBadgeClass = isEmptyFolder
+                      ? 'bg-es-surface-inset text-es-ink-muted border-es-border-hairline'
                       : folder.reviewPriorityPercent > 30
-                      ? 'border-l-[#B91C1C]'
+                      ? 'bg-es-pastel-rose text-es-pastel-rose-fg border-es-pastel-rose-fg/15'
                       : folder.reviewPriorityPercent >= 10
-                      ? 'border-l-[#D97706]'
-                      : 'border-l-[#047857]';
-
-                    const priorityTextClass = isEmptyFolder
-                      ? 'text-slate-500'
-                      : folder.reviewPriorityPercent > 30
-                      ? 'text-[#B91C1C]'
-                      : folder.reviewPriorityPercent >= 10
-                      ? 'text-[#D97706]'
-                      : 'text-[#047857]';
+                      ? 'bg-es-pastel-peach text-es-pastel-peach-fg border-es-pastel-peach-fg/15'
+                      : 'bg-es-pastel-mint text-es-pastel-mint-fg border-es-pastel-mint-fg/15';
 
                     const previewTopics = folder.topics.slice(0, 3);
                     const remainingCount = Math.max(0, folder.topics.length - 3);
@@ -1434,26 +1456,28 @@ export default function App() {
                             });
                           }
                         }}
-                        className={`text-left bg-white border border-[#E2E8F0] border-l-4 ${leftBorderClass} hover:border-slate-300 hover:shadow-sm rounded-xl p-5 transition-all duration-150 flex flex-col justify-between group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2`}
+                        className="text-left bg-es-surface border border-es-border-hairline hover:border-es-ink-subtle/40 rounded-2xl shadow-es-card p-5 flex flex-col justify-between group cursor-pointer es-pressable"
                       >
                         <div className="w-full space-y-3 mb-4">
-                          {/* Top Row: Folder Icon + Priority Meta + Edit/Delete Actions */}
+                          {/* Top Row: Folder Icon + Pastel Review Badge + Edit/Delete Actions */}
                           <div className="flex items-start justify-between gap-2">
-                            <div className="flex items-center gap-2.5 min-w-0 pt-0.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
                               <span
-                                className={`w-9 h-9 rounded-lg inline-flex items-center justify-center shrink-0 border ${
+                                className={`w-10 h-10 rounded-xl inline-flex items-center justify-center shrink-0 border ${
                                   folder.isUncategorized || isEmptyFolder
-                                    ? 'bg-slate-50 border-[#E2E8F0] text-slate-500'
-                                    : 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1E40AF]'
+                                    ? 'bg-es-surface-inset border-es-border-hairline text-es-ink-subtle'
+                                    : 'bg-es-surface-inset border-es-border-hairline text-es-ink'
                                 }`}
                               >
                                 <Folder className="w-4 h-4" />
                               </span>
-                              <div className="min-w-0">
-                                <p className={`font-mono tabular-nums text-xs font-semibold ${priorityTextClass}`}>
+                              <div className="min-w-0 space-y-1">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-lg border font-mono tabular-nums text-xs font-semibold whitespace-nowrap ${priorityBadgeClass}`}
+                                >
                                   {isEmptyFolder ? 'Thư mục trống' : `Cần ôn ${folder.reviewPriorityPercent}%`}
-                                </p>
-                                <p className="text-xs font-mono tabular-nums text-slate-500">
+                                </span>
+                                <p className="text-xs font-mono tabular-nums text-es-ink-subtle">
                                   {folder.topicCount} bài · {folder.totalQuestions} câu
                                 </p>
                               </div>
@@ -1471,7 +1495,7 @@ export default function App() {
                                     setRenameFolderInput(folder.folderTitle);
                                     setRenameFolderError('');
                                   }}
-                                  className="min-w-[40px] min-h-[40px] w-10 h-10 inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#1E40AF] hover:bg-[#EFF6FF] transition-colors"
+                                  className="min-w-[44px] min-h-[44px] w-11 h-11 inline-flex items-center justify-center rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset es-pressable"
                                 >
                                   <Pencil className="w-4 h-4" />
                                 </button>
@@ -1483,7 +1507,7 @@ export default function App() {
                                     e.stopPropagation();
                                     setDeletingFolder(folder.folderTitle);
                                   }}
-                                  className="min-w-[40px] min-h-[40px] w-10 h-10 inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#B91C1C] hover:bg-[#FEF2F2] transition-colors"
+                                  className="min-w-[44px] min-h-[44px] w-11 h-11 inline-flex items-center justify-center rounded-xl text-es-ink-muted hover:text-es-pastel-rose-fg hover:bg-es-pastel-rose es-pressable"
                                 >
                                   <Trash2 className="w-4 h-4" />
                                 </button>
@@ -1492,14 +1516,14 @@ export default function App() {
                           </div>
 
                           {/* Folder Title */}
-                          <h3 className="text-base font-bold text-slate-900 group-hover:text-[#1E40AF] transition-colors leading-snug">
+                          <h3 className="text-base sm:text-lg font-semibold text-es-ink leading-snug">
                             {folder.folderTitle}
                           </h3>
 
                           {/* Sub-topic Preview List (max 3) */}
                           <div className="space-y-1 pt-0.5">
                             {isEmptyFolder ? (
-                              <p className="text-xs italic text-slate-400 leading-relaxed">
+                              <p className="text-xs italic text-es-ink-subtle leading-relaxed">
                                 Thư mục trống — bấm Nạp JSON hoặc chuyển bài vào đây
                               </p>
                             ) : (
@@ -1507,14 +1531,14 @@ export default function App() {
                                 {previewTopics.map((t) => (
                                   <div
                                     key={t.topicId}
-                                    className="flex items-center gap-1.5 text-xs text-slate-600"
+                                    className="flex items-center gap-1.5 text-xs text-es-ink-muted"
                                   >
-                                    <span className="text-slate-300 shrink-0" aria-hidden="true">•</span>
+                                    <span className="text-es-ink-subtle shrink-0" aria-hidden="true">·</span>
                                     <span className="truncate">{t.topicTitle}</span>
                                   </div>
                                 ))}
                                 {remainingCount > 0 && (
-                                  <p className="text-xs font-medium text-slate-500 pl-3">
+                                  <p className="text-xs font-medium text-es-ink-subtle pl-2.5">
                                     +{remainingCount} bài khác
                                   </p>
                                 )}
@@ -1523,32 +1547,27 @@ export default function App() {
                           </div>
                         </div>
 
-                        <div className="w-full space-y-2.5 pt-3 border-t border-[#E2E8F0]">
-                          <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-600">
+                        <div className="w-full space-y-2.5 pt-3 border-t border-es-border-hairline">
+                          <div className="flex items-center justify-between text-xs font-mono tabular-nums text-es-ink-muted">
                             <span>
                               Đã làm {folder.answeredCount}/{folder.totalQuestions}
                             </span>
                             <span>
-                              <span className="text-[#047857] font-semibold">{folder.correctCount} đúng</span>
-                              <span className="mx-1.5 text-slate-300">/</span>
-                              <span className="text-[#B91C1C] font-semibold">{folder.wrongCount} sai</span>
+                              <span className="text-es-pastel-mint-fg font-semibold">{folder.correctCount} đúng</span>
+                              <span className="mx-1.5 text-es-ink-subtle">/</span>
+                              <span className="text-es-pastel-rose-fg font-semibold">{folder.wrongCount} sai</span>
                             </span>
                           </div>
 
-                          <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden flex">
+                          <div className="w-full bg-es-surface-inset h-1.5 rounded-full overflow-hidden flex">
                             <div
-                              className="bg-[#047857] h-full transition-all duration-300"
+                              className="bg-es-pastel-mint-fg h-full transition-all duration-300"
                               style={{ width: `${correctPct}%` }}
                             />
                             <div
-                              className="bg-[#B91C1C] h-full transition-all duration-300"
+                              className="bg-es-pastel-rose-fg h-full transition-all duration-300"
                               style={{ width: `${wrongPct}%` }}
                             />
-                          </div>
-
-                          <div className="pt-0.5 flex items-center justify-between text-sm font-semibold text-[#1E40AF]">
-                            <span>Mở thư mục</span>
-                            <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-1" />
                           </div>
                         </div>
                       </div>
@@ -1558,88 +1577,44 @@ export default function App() {
               </section>
             ) : (
               <section className="space-y-5">
-                {/* Inside Folder Header */}
-                <div className="bg-white border border-[#E2E8F0] rounded-xl p-5 sm:p-6 space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedFolder(null)}
-                      className="self-start min-h-[44px] -ml-2 px-2.5 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-600 hover:text-[#1E40AF] transition-colors duration-150 active:scale-[0.98] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
-                    >
-                      <ArrowLeft className="w-4 h-4" />
-                      <span>Quay lại danh sách thư mục</span>
-                    </button>
+                {/* Inside Folder Header: Clean Back Link + Single-Row Folder Title with ⋮ Action Trigger */}
+                <div className="bg-es-surface border border-es-border-hairline rounded-2xl shadow-es-card p-4 sm:p-5 space-y-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFolderMenuOpen(false);
+                      setTopicMenuTarget(null);
+                      setSelectedFolder(null);
+                    }}
+                    className="min-h-[44px] -ml-2 -mt-1 px-2.5 inline-flex items-center gap-1.5 text-sm font-semibold text-es-ink-muted hover:text-es-ink rounded-xl es-pressable"
+                  >
+                    <ArrowLeft className="w-4 h-4 shrink-0" />
+                    <span>Quay lại danh sách thư mục</span>
+                  </button>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      {!activeFolderMetric.isUncategorized && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingFolder(activeFolderMetric.folderTitle);
-                              setRenameFolderInput(activeFolderMetric.folderTitle);
-                              setRenameFolderError('');
-                            }}
-                            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            <span>Đổi tên</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeletingFolder(activeFolderMetric.folderTitle)}
-                            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-[#FECACA] bg-white hover:bg-[#FEF2F2] text-[#B91C1C] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Xóa thư mục</span>
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTopicJsonInput('');
-                          setTopicFolderInput(
-                            activeFolderMetric.isUncategorized ? '' : activeFolderMetric.folderTitle
-                          );
-                          setTopicImportMessage('');
-                          setShowTopicModal(true);
-                        }}
-                        className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-xs sm:text-sm font-semibold transition-all duration-150 active:scale-[0.98] min-h-[40px]"
-                      >
-                        <Upload className="w-4 h-4" />
-                        <span>+ Nạp chuyên đề JSON</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pt-2 border-t border-[#E2E8F0]">
-                    <div className="flex items-start gap-3">
-                      <span
-                        className={`w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 border ${
-                          activeFolderMetric.isUncategorized
-                            ? 'bg-slate-50 border-[#E2E8F0] text-slate-600'
-                            : 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1E40AF]'
-                        }`}
-                      >
+                  <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-es-border-hairline">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-11 h-11 rounded-xl inline-flex items-center justify-center shrink-0 border border-es-border-hairline bg-es-surface-inset text-es-ink">
                         <FolderOpen className="w-5 h-5" />
                       </span>
-                      <div>
-                        <h2 className="text-xl font-bold text-slate-900 leading-snug">
+                      <div className="min-w-0">
+                        <h2 className="text-lg sm:text-xl font-bold tracking-tight text-es-ink leading-snug text-balance">
                           {activeFolderMetric.folderTitle}
                         </h2>
-                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-slate-500 mt-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-mono tabular-nums text-es-ink-subtle mt-1">
                           <span>{activeFolderMetric.topicCount} bộ đề</span>
                           <span aria-hidden="true">·</span>
-                          <span>{activeFolderMetric.totalQuestions} câu hỏi</span>
+                          <span>{activeFolderMetric.totalQuestions} câu</span>
                           <span aria-hidden="true">·</span>
                           <span
-                            className={`font-semibold ${
-                              activeFolderMetric.reviewPriorityPercent > 30
-                                ? 'text-[#B91C1C]'
+                            className={`inline-flex items-center px-2 py-0.5 rounded-lg border font-semibold ${
+                              activeFolderMetric.topicCount === 0
+                                ? 'bg-es-surface-inset text-es-ink-muted border-es-border-hairline'
+                                : activeFolderMetric.reviewPriorityPercent > 30
+                                ? 'bg-es-pastel-rose text-es-pastel-rose-fg border-es-pastel-rose-fg/15'
                                 : activeFolderMetric.reviewPriorityPercent >= 10
-                                ? 'text-[#D97706]'
-                                : 'text-[#047857]'
+                                ? 'bg-es-pastel-peach text-es-pastel-peach-fg border-es-pastel-peach-fg/15'
+                                : 'bg-es-pastel-mint text-es-pastel-mint-fg border-es-pastel-mint-fg/15'
                             }`}
                           >
                             Cần ôn {activeFolderMetric.reviewPriorityPercent}%
@@ -1647,16 +1622,27 @@ export default function App() {
                         </div>
                       </div>
                     </div>
+
+                    <button
+                      type="button"
+                      aria-label={`Tùy chọn thư mục ${activeFolderMetric.folderTitle}`}
+                      aria-haspopup="menu"
+                      aria-expanded={folderMenuOpen}
+                      onClick={() => setFolderMenuOpen((prev) => !prev)}
+                      className="min-w-[44px] min-h-[44px] rounded-xl bg-[var(--es-surface-inset)] border border-es-border-hairline text-es-ink hover:bg-es-border-hairline/40 inline-flex items-center justify-center shrink-0 es-pressable"
+                    >
+                      <MoreVertical className="w-5 h-5" />
+                    </button>
                   </div>
                 </div>
 
                 {/* Child TopicPack Grid or Empty State */}
                 {activeFolderMetric.topics.length === 0 ? (
-                  <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center space-y-3">
-                    <p className="text-sm font-medium text-slate-600">
+                  <div className="bg-es-surface border border-dashed border-es-border-hairline rounded-2xl shadow-es-card p-8 text-center space-y-3">
+                    <p className="text-sm font-semibold text-es-ink">
                       Thư mục này chưa có bài tập nào.
                     </p>
-                    <p className="text-xs text-slate-500">
+                    <p className="text-xs text-es-ink-muted">
                       Bấm nút nạp chuyên đề JSON hoặc chuyển bài tập từ thư mục khác vào đây.
                     </p>
                     <div className="pt-1">
@@ -1670,7 +1656,7 @@ export default function App() {
                           setTopicImportMessage('');
                           setShowTopicModal(true);
                         }}
-                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold min-h-[44px]"
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold min-h-[44px] es-pressable"
                       >
                         <Upload className="w-4 h-4" />
                         <span>+ Nạp chuyên đề JSON vào đây</span>
@@ -1678,7 +1664,7 @@ export default function App() {
                     </div>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
                     {activeFolderMetric.topics.map((metric) => {
                       const topic = topics.find((t) => t.topicId === metric.topicId);
                       if (!topic) return null;
@@ -1686,6 +1672,13 @@ export default function App() {
                         metric.totalQuestions > 0 ? (metric.correctCount / metric.totalQuestions) * 100 : 0;
                       const wrongPct =
                         metric.totalQuestions > 0 ? (metric.wrongCount / metric.totalQuestions) * 100 : 0;
+
+                      const topicPriorityBadgeClass =
+                        metric.reviewPriorityPercent > 30
+                          ? 'bg-es-pastel-rose text-es-pastel-rose-fg border-es-pastel-rose-fg/15'
+                          : metric.reviewPriorityPercent >= 10
+                          ? 'bg-es-pastel-peach text-es-pastel-peach-fg border-es-pastel-peach-fg/15'
+                          : 'bg-es-pastel-mint text-es-pastel-mint-fg border-es-pastel-mint-fg/15';
 
                       return (
                         <div
@@ -1699,20 +1692,14 @@ export default function App() {
                               startTopicPractice(topic);
                             }
                           }}
-                          className="text-left bg-white border border-[#E2E8F0] hover:border-[#1E40AF] rounded-xl p-5 transition-all duration-150 flex flex-col justify-between group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2"
+                          className="text-left bg-es-surface border border-es-border-hairline hover:border-es-ink-subtle/40 rounded-2xl shadow-es-card p-5 flex flex-col justify-between gap-4 group cursor-pointer es-pressable"
                         >
-                          <div className="w-full">
-                            {/* Top Row: Meta + 3 Action Buttons (Chuyển thư mục, Đổi tên, Xóa) */}
-                            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                              <div className="flex items-center gap-1.5 text-xs text-slate-500 min-w-0">
+                          {/* Tier 1: Pastel Priority Badge + Question Count & Top-Right ⋮ Button */}
+                          <div className="w-full space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 text-xs text-es-ink-subtle min-w-0">
                                 <span
-                                  className={`font-mono tabular-nums font-semibold whitespace-nowrap ${
-                                    metric.reviewPriorityPercent > 30
-                                      ? 'text-[#B91C1C]'
-                                      : metric.reviewPriorityPercent >= 10
-                                      ? 'text-[#D97706]'
-                                      : 'text-[#047857]'
-                                  }`}
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-lg border font-mono tabular-nums font-semibold whitespace-nowrap ${topicPriorityBadgeClass}`}
                                 >
                                   Cần ôn {metric.reviewPriorityPercent}%
                                 </span>
@@ -1722,81 +1709,51 @@ export default function App() {
                                 </span>
                               </div>
 
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  title="Chuyển thư mục"
-                                  aria-label={`Chuyển thư mục bài ${topic.topicTitle}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setMovingTopic(topic);
-                                    setMoveFolderInput(topic.folderTitle ?? '');
-                                  }}
-                                  className="min-h-[40px] px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#EFF6FF] hover:border-[#BFDBFE] hover:text-[#1E40AF] text-slate-600 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
-                                >
-                                  <FolderInput className="w-3.5 h-3.5 shrink-0" />
-                                  <span>Chuyển thư mục</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  title="Đổi tên bài tập"
-                                  aria-label={`Đổi tên bài ${topic.topicTitle}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setRenamingTopic(topic);
-                                    setRenameTopicInput(topic.topicTitle);
-                                    setRenameTopicError('');
-                                  }}
-                                  className="min-w-[40px] min-h-[40px] w-10 h-10 inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-500 hover:text-[#1E40AF] hover:bg-[#EFF6FF] hover:border-[#BFDBFE] transition-colors"
-                                >
-                                  <Pencil className="w-4 h-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  title="Xóa bài tập"
-                                  aria-label={`Xóa bài ${topic.topicTitle}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setDeletingTopic(topic);
-                                  }}
-                                  className="min-w-[40px] min-h-[40px] w-10 h-10 inline-flex items-center justify-center rounded-lg border border-[#FECACA] bg-white text-[#B91C1C] hover:bg-[#FEF2F2] transition-colors"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              </div>
+                              <button
+                                type="button"
+                                title="Tùy chọn bài tập"
+                                aria-label={`Tùy chọn bài ${topic.topicTitle}`}
+                                aria-haspopup="menu"
+                                aria-expanded={topicMenuTarget?.topicId === topic.topicId}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setTopicMenuTarget(topic);
+                                }}
+                                onKeyDown={(e) => e.stopPropagation()}
+                                className="min-w-[40px] min-h-[40px] w-10 h-10 -mr-1.5 -mt-1 inline-flex items-center justify-center rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset shrink-0 es-pressable"
+                              >
+                                <MoreVertical className="w-4 h-4" />
+                              </button>
                             </div>
 
-                            <h3 className="text-base font-bold text-slate-900 group-hover:text-[#1E40AF] transition-colors leading-snug mb-2">
+                            {/* Tier 2: Topic Title */}
+                            <h3 className="text-base sm:text-lg font-semibold text-es-ink leading-snug">
                               {topic.topicTitle}
                             </h3>
                           </div>
 
-                          <div className="w-full space-y-3 pt-4 border-t border-[#E2E8F0]">
-                            <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-600">
+                          {/* Tier 3: Progress Stats + Thin Progress Bar */}
+                          <div className="w-full space-y-2.5 pt-3 border-t border-es-border-hairline">
+                            <div className="flex items-center justify-between text-xs font-mono tabular-nums text-es-ink-muted">
                               <span>
                                 Đã làm {metric.answeredCount}/{metric.totalQuestions}
                               </span>
                               <span>
-                                <span className="text-[#047857] font-semibold">{metric.correctCount} đúng</span>
-                                <span className="mx-1.5 text-slate-300">/</span>
-                                <span className="text-[#B91C1C] font-semibold">{metric.wrongCount} sai</span>
+                                <span className="text-es-pastel-mint-fg font-semibold">{metric.correctCount} đúng</span>
+                                <span className="mx-1.5 text-es-ink-subtle">/</span>
+                                <span className="text-es-pastel-rose-fg font-semibold">{metric.wrongCount} sai</span>
                               </span>
                             </div>
 
-                            <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden flex">
+                            <div className="w-full bg-es-surface-inset h-1.5 rounded-full overflow-hidden flex">
                               <div
-                                className="bg-[#047857] h-full transition-all duration-300"
+                                className="bg-es-pastel-mint-fg h-full transition-all duration-300"
                                 style={{ width: `${correctPct}%` }}
                               />
                               <div
-                                className="bg-[#B91C1C] h-full transition-all duration-300"
+                                className="bg-es-pastel-rose-fg h-full transition-all duration-300"
                                 style={{ width: `${wrongPct}%` }}
                               />
-                            </div>
-
-                            <div className="pt-1 flex items-center justify-between text-sm font-semibold text-[#1E40AF]">
-                              <span>Mở bài luyện tập</span>
-                              <ArrowRight className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-1" />
                             </div>
                           </div>
                         </div>
@@ -1810,23 +1767,24 @@ export default function App() {
         )}
 
         {activeTab === 'practice' && selectedTopic && currentQuestion && (
-          <div className="max-w-3xl mx-auto space-y-6">
-            {/* Practice Header Strip */}
-            <div className="flex flex-col gap-3.5 pb-4 border-b border-[#E2E8F0]">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-1 min-w-0">
+          <div className="w-full max-w-3xl mx-auto flex-1 flex flex-col">
+            <div className="flex-1 space-y-4 sm:space-y-5 pb-4 sm:pb-5">
+            {/* Compact Practice Header Strip (Warm Paper Craft) */}
+            <div className="flex flex-col gap-3 pb-3.5 border-b border-es-border-hairline">
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="space-y-0.5 min-w-0">
                   <button
                     type="button"
                     onClick={() => {
                       setShowCompletionSummary(false);
                       setActiveTab('dashboard');
                     }}
-                    className="min-h-[44px] -ml-2 px-2 inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-[#1E40AF] transition-colors duration-150 active:scale-[0.98] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                    className="min-h-[44px] -ml-2 -mt-1 px-2 inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-es-ink-muted hover:text-es-ink rounded-xl es-pressable"
                   >
-                    <ArrowLeft className="w-4 h-4" />
+                    <ArrowLeft className="w-4 h-4 shrink-0" />
                     <span>Danh sách chuyên đề</span>
                   </button>
-                  <h2 className="text-lg sm:text-xl font-bold text-slate-900 leading-snug">
+                  <h2 className="text-base sm:text-xl font-bold tracking-tight text-es-ink leading-snug text-balance">
                     {selectedTopic.topicTitle}
                   </h2>
                 </div>
@@ -1836,7 +1794,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setShowCompletionSummary(true)}
-                      className="min-h-[40px] px-3 py-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1E40AF] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                      className="min-h-[40px] px-3 py-1.5 rounded-xl border border-es-pastel-mint-fg/20 bg-es-pastel-mint text-es-pastel-mint-fg hover:brightness-95 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap es-pressable"
                     >
                       <ClipboardCheck className="w-4 h-4 shrink-0" />
                       <span>Xem tổng kết</span>
@@ -1845,98 +1803,102 @@ export default function App() {
                 )}
               </div>
 
-              {/* Topic-Isolated Filter Tabs & Reset Actions */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <div
-                  role="tablist"
-                  aria-label="Lọc câu hỏi trong bài này"
-                  className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 border border-[#E2E8F0] self-start max-w-full overflow-x-auto"
+              {/* Single-row horizontal scrollable filter chips (no reset buttons here) */}
+              <div
+                role="tablist"
+                aria-label="Lọc câu hỏi trong bài này"
+                className="flex items-center gap-2 overflow-x-auto no-scrollbar p-1 rounded-full bg-es-surface-inset border border-es-border-hairline w-fit max-w-full"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={practiceFilter === 'all'}
+                  onClick={() => handleChangePracticeFilter('all')}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 font-mono tabular-nums es-pressable ${
+                    practiceFilter === 'all'
+                      ? 'bg-es-surface text-es-ink shadow-es-card'
+                      : 'text-es-ink-muted hover:text-es-ink'
+                  }`}
                 >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={practiceFilter === 'all'}
-                    onClick={() => handleChangePracticeFilter('all')}
-                    className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-all duration-150 font-mono tabular-nums ${
-                      practiceFilter === 'all'
-                        ? 'bg-white text-[#1E40AF] shadow-xs border border-[#E2E8F0]'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Tất cả ({practiceSummaryStats.totalQuestions})
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={practiceFilter === 'wrong'}
-                    onClick={() => handleChangePracticeFilter('wrong')}
-                    className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-all duration-150 font-mono tabular-nums ${
-                      practiceFilter === 'wrong'
-                        ? 'bg-white text-[#B91C1C] shadow-xs border border-[#FECACA]'
-                        : practiceSummaryStats.wrongCount > 0
-                        ? 'text-[#B91C1C] hover:bg-white/60'
-                        : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    Câu sai ({practiceSummaryStats.wrongCount})
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={practiceFilter === 'bookmarked'}
-                    onClick={() => handleChangePracticeFilter('bookmarked')}
-                    className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-all duration-150 font-mono tabular-nums ${
-                      practiceFilter === 'bookmarked'
-                        ? 'bg-white text-[#B45309] shadow-xs border border-[#FDE68A]'
-                        : practiceSummaryStats.bookmarkedCount > 0
-                        ? 'text-[#B45309] hover:bg-white/60'
-                        : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    Đã lưu ({practiceSummaryStats.bookmarkedCount})
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {practiceSummaryStats.wrongCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowResetWrongConfirmModal(true)}
-                      className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B91C1C]"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                      <span>Làm lại câu sai</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    aria-label="Làm lại tất cả các câu trong bài từ câu 1"
-                    onClick={() => setShowResetConfirmModal(true)}
-                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#FEF2F2] hover:border-[#FECACA] hover:text-[#B91C1C] text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                    <span>Làm lại tất cả</span>
-                  </button>
-                </div>
+                  Tất cả ({practiceSummaryStats.totalQuestions})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={practiceFilter === 'wrong'}
+                  onClick={() => handleChangePracticeFilter('wrong')}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 font-mono tabular-nums es-pressable ${
+                    practiceFilter === 'wrong'
+                      ? 'bg-es-surface text-es-pastel-rose-fg shadow-es-card'
+                      : practiceSummaryStats.wrongCount > 0
+                      ? 'text-es-pastel-rose-fg hover:bg-es-surface/60'
+                      : 'text-es-ink-muted hover:text-es-ink'
+                  }`}
+                >
+                  Câu sai ({practiceSummaryStats.wrongCount})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={practiceFilter === 'bookmarked'}
+                  onClick={() => handleChangePracticeFilter('bookmarked')}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 font-mono tabular-nums es-pressable ${
+                    practiceFilter === 'bookmarked'
+                      ? 'bg-es-surface text-es-pastel-peach-fg shadow-es-card'
+                      : practiceSummaryStats.bookmarkedCount > 0
+                      ? 'text-es-pastel-peach-fg hover:bg-es-surface/60'
+                      : 'text-es-ink-muted hover:text-es-ink'
+                  }`}
+                >
+                  Đã lưu ({practiceSummaryStats.bookmarkedCount})
+                </button>
               </div>
 
-              {/* Question Navigation Bar with Clickable Question Navigator Grid Trigger */}
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="text-xs font-mono tabular-nums text-slate-500">
-                  Đã làm {practiceSummaryStats.answeredCount}/{selectedTopic.questions.length} câu
-                  <span className="mx-1.5 text-slate-300">·</span>
-                  <span className="text-[#047857] font-semibold">{practiceSummaryStats.correctCount} đúng</span>
-                  <span className="mx-1 text-slate-300">/</span>
-                  <span className="text-[#B91C1C] font-semibold">{practiceSummaryStats.wrongCount} sai</span>
-                </span>
+              {/* Row 1 (Metrics Strip + Thin Progress Bar) & Row 2 (Centered Quick Navigator) */}
+              <div className="space-y-2.5 pt-0.5">
+                {/* Hàng 1: Thanh thông số 1 dòng ngang duy nhất + thanh tiến độ mảnh ngay dưới */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums">
+                    <span className="text-es-ink-muted whitespace-nowrap">
+                      Đã làm {practiceSummaryStats.answeredCount}/{selectedTopic.questions.length} câu
+                    </span>
+                    <span className="inline-flex items-center whitespace-nowrap shrink-0">
+                      <span className="text-es-pastel-mint-fg font-semibold">
+                        {practiceSummaryStats.correctCount} đúng
+                      </span>
+                      <span className="mx-1.5 text-es-ink-subtle" aria-hidden="true">
+                        •
+                      </span>
+                      <span className="text-es-pastel-rose-fg font-semibold">
+                        {practiceSummaryStats.wrongCount} sai
+                      </span>
+                    </span>
+                  </div>
 
-                <div className="flex items-center gap-2">
+                  <div className="w-full h-1.5 bg-es-surface-inset rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-es-cta rounded-full transition-all duration-200"
+                      style={{
+                        width: `${
+                          filteredQuestionIndices.length > 0
+                            ? practiceFilter !== 'all' && filteredPosition >= 0
+                              ? ((filteredPosition + 1) / filteredQuestionIndices.length) * 100
+                              : ((currentQuestionIndex + 1) / selectedTopic.questions.length) * 100
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {/* Hàng 2: Bộ điều hướng nhanh căn giữa cân đối */}
+                <div className="flex items-center justify-center gap-2.5">
                   <button
                     type="button"
                     aria-label="Câu trước"
                     disabled={!canGoPrev || filteredQuestionIndices.length === 0}
                     onClick={handlePrevQuestion}
-                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border border-es-border-hairline bg-es-surface shadow-es-card text-es-ink hover:bg-es-surface-inset disabled:opacity-40 disabled:cursor-not-allowed es-pressable"
                   >
                     <ArrowLeft className="w-4 h-4" />
                   </button>
@@ -1947,15 +1909,15 @@ export default function App() {
                     aria-expanded={showNavigatorModal}
                     aria-label="Mở danh sách chọn nhanh câu hỏi"
                     onClick={() => setShowNavigatorModal(true)}
-                    className="min-h-[44px] px-3 sm:px-3.5 py-2 rounded-lg border border-[#E2E8F0] bg-white hover:border-[#1E40AF] hover:bg-[#EFF6FF] text-[#1E40AF] font-mono tabular-nums text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-all duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                    className="min-h-[44px] px-4 py-2 rounded-xl border border-es-border-hairline bg-es-surface shadow-es-card hover:bg-es-surface-inset text-es-ink font-mono tabular-nums text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap es-pressable"
                   >
-                    <LayoutGrid className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <LayoutGrid className="w-4 h-4 text-es-ink-muted shrink-0" aria-hidden="true" />
                     <span>
                       {practiceFilter !== 'all' && filteredQuestionIndices.length > 0 && filteredPosition >= 0
                         ? `Câu ${currentQuestionIndex + 1} (${filteredPosition + 1}/${filteredQuestionIndices.length})`
                         : `Câu ${currentQuestionIndex + 1} / ${selectedTopic.questions.length}`}
                     </span>
-                    <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                    <ChevronDown className="w-3.5 h-3.5 text-es-ink-subtle shrink-0" aria-hidden="true" />
                   </button>
 
                   <button
@@ -1963,7 +1925,7 @@ export default function App() {
                     aria-label="Câu tiếp theo"
                     disabled={!hasNextInFilter || showCompletionSummary || filteredQuestionIndices.length === 0}
                     onClick={handleNextQuestion}
-                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF]"
+                    className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl border border-es-border-hairline bg-es-surface shadow-es-card text-es-ink hover:bg-es-surface-inset disabled:opacity-40 disabled:cursor-not-allowed es-pressable"
                   >
                     <ArrowRight className="w-4 h-4" />
                   </button>
@@ -1992,21 +1954,27 @@ export default function App() {
                 }}
               />
             ) : filteredQuestionIndices.length === 0 ? (
-              <div className="bg-white border border-[#E2E8F0] rounded-xl p-8 sm:p-10 text-center space-y-4">
-                <div className="w-12 h-12 rounded-full bg-[#F8FAFC] border border-[#E2E8F0] text-slate-500 inline-flex items-center justify-center mx-auto">
+              <div className="bg-es-surface border border-es-border-hairline rounded-3xl shadow-es-card p-8 sm:p-10 text-center space-y-4">
+                <div
+                  className={`w-12 h-12 rounded-full inline-flex items-center justify-center mx-auto ${
+                    practiceFilter === 'wrong'
+                      ? 'bg-es-pastel-mint text-es-pastel-mint-fg'
+                      : 'bg-es-pastel-peach text-es-pastel-peach-fg'
+                  }`}
+                >
                   {practiceFilter === 'wrong' ? (
-                    <CheckCircle2 className="w-6 h-6 text-[#047857]" />
+                    <CheckCircle2 className="w-6 h-6" />
                   ) : (
-                    <Star className="w-6 h-6 text-[#D97706]" />
+                    <Star className="w-6 h-6" />
                   )}
                 </div>
                 <div className="space-y-1">
-                  <h3 className="text-base sm:text-lg font-bold text-slate-900">
+                  <h3 className="text-base sm:text-lg font-bold text-es-ink">
                     {practiceFilter === 'wrong'
                       ? 'Chưa có câu sai nào trong bài này'
                       : 'Chưa có câu nào được lưu trong bài này'}
                   </h3>
-                  <p className="text-sm text-slate-600">
+                  <p className="text-sm text-es-ink-muted max-w-md mx-auto leading-relaxed">
                     {practiceFilter === 'wrong'
                       ? 'Tất cả các câu bạn đã làm trong bài hiện đều chính xác hoặc chưa có câu làm sai.'
                       : 'Bấm biểu tượng ngôi sao ở góc trên câu hỏi để lưu nhanh những câu cần chú ý.'}
@@ -2015,33 +1983,19 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => handleChangePracticeFilter('all')}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold es-pressable"
                 >
                   Xem tất cả câu hỏi
                 </button>
               </div>
             ) : (
               <>
-                {/* Thin Question Progress Bar */}
-                <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-[#1E40AF] transition-all duration-200"
-                    style={{
-                      width: `${
-                        practiceFilter !== 'all' && filteredQuestionIndices.length > 0 && filteredPosition >= 0
-                          ? ((filteredPosition + 1) / filteredQuestionIndices.length) * 100
-                          : ((currentQuestionIndex + 1) / selectedTopic.questions.length) * 100
-                      }%`,
-                    }}
-                  />
-                </div>
-
-                {/* Main Exercise Paper Card */}
-                <article className="bg-white border border-[#E2E8F0] rounded-xl p-6 sm:p-8 space-y-6">
-                  {/* Top Card Row: Quiet Unboxed Metadata + Bookmark Star Toggle */}
+                {/* Main Exercise Paper Card (Warm Paper Craft) */}
+                <article className="bg-es-surface border border-es-border-hairline rounded-3xl shadow-es-card p-5 sm:p-8 space-y-5 sm:space-y-6">
+                  {/* Top Card Row: Quiet Unboxed Metadata + Translate & Bookmark Controls */}
                   <div className="flex items-start justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 pt-2">
-                      <span className="font-medium text-slate-700">{currentQuestion.section}</span>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-es-ink-subtle pt-2">
+                      <span className="font-medium text-es-ink-muted">{currentQuestion.section}</span>
                       <span aria-hidden="true">·</span>
                       <span>
                         {currentQuestion.type === 'mcq'
@@ -2052,490 +2006,571 @@ export default function App() {
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      aria-label={
-                        bookmarkedSet.has(currentQuestion.id)
-                          ? 'Bỏ lưu câu hỏi này'
-                          : 'Lưu câu hỏi này để xem lại'
-                      }
-                      aria-pressed={bookmarkedSet.has(currentQuestion.id)}
-                      title={
-                        bookmarkedSet.has(currentQuestion.id)
-                          ? 'Bỏ lưu câu hỏi này'
-                          : 'Lưu câu hỏi này'
-                      }
-                      onClick={handleToggleCurrentBookmark}
-                      className={`min-w-[44px] min-h-[44px] w-11 h-11 -mt-1 -mr-1 inline-flex items-center justify-center rounded-xl border transition-all duration-150 active:scale-95 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] ${
-                        bookmarkedSet.has(currentQuestion.id)
-                          ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#D97706]'
-                          : 'bg-white border-[#E2E8F0] text-slate-400 hover:text-[#D97706] hover:border-[#FDE68A] hover:bg-[#FFFBEB]/60'
-                      }`}
-                    >
-                      <Star
-                        className={`w-5 h-5 transition-transform duration-150 ${
-                          bookmarkedSet.has(currentQuestion.id)
-                            ? 'fill-[#F59E0B] text-[#D97706]'
-                            : ''
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-              {/* Exercise Body by Type */}
-              <div>
-                {currentQuestion.type === 'fill_blank' ? (
-                  renderInlineFillBlankPrompt(currentQuestion)
-                ) : currentQuestion.type === 'mcq' ? (
-                  <div className="space-y-5">
-                    <div className="space-y-2.5">
-                      <p className="font-english text-lg sm:text-[19px] font-medium text-slate-900 whitespace-pre-wrap leading-relaxed">
-                        {currentQuestion.prompt}
-                      </p>
-                      {renderTranslationToggle()}
-                    </div>
-
-                    <div className="space-y-3" role="radiogroup" aria-label="Các phương án trả lời">
-                      {(currentQuestion.options ?? []).map((opt) => {
-                        const isSelected = userAnswerMCQ === opt.id;
-                        const isCorrectOpt = opt.id === currentQuestion.correctOptionId;
-
-                        let stateClasses =
-                          'border-[#E2E8F0] bg-white text-slate-800 hover:border-slate-400 hover:bg-slate-50/70';
-
-                        if (!isSubmitted && isSelected) {
-                          stateClasses =
-                            'border-[#1E40AF] bg-[#EFF6FF] text-[#1E3A8A] ring-1 ring-[#1E40AF]';
-                        } else if (isSubmitted && isCorrectOpt) {
-                          stateClasses = 'border-[#047857] bg-[#ECFDF5] text-[#065F46]';
-                        } else if (isSubmitted && isSelected && !isCorrectOpt) {
-                          stateClasses = 'border-[#B91C1C] bg-[#FEF2F2] text-[#991B1B]';
-                        } else if (isSubmitted) {
-                          stateClasses = 'border-[#E2E8F0] bg-slate-50/60 text-slate-500';
+                    <div className="flex items-center gap-1.5 shrink-0 -mt-1 -mr-1">
+                      <button
+                        type="button"
+                        aria-expanded={showTranslation}
+                        aria-label={
+                          showTranslation
+                            ? 'Ẩn bản dịch tiếng Việt'
+                            : 'Dịch nghĩa câu hỏi sang tiếng Việt'
                         }
-
-                        return (
-                          <button
-                            type="button"
-                            key={opt.id}
-                            role="radio"
-                            aria-checked={isSelected}
-                            disabled={isSubmitted}
-                            onClick={() => {
-                              if (isSubmitted) return;
-                              setUserAnswerMCQ(opt.id);
-                              updateDraftForCurrentQuestion(opt.id);
-                            }}
-                            className={`w-full min-h-[52px] text-left px-4 py-3.5 rounded-xl border transition-all duration-150 ${
-                              !isSubmitted ? 'active:scale-[0.98] cursor-pointer' : 'cursor-default'
-                            } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 flex items-center justify-between gap-4 ${stateClasses}`}
-                          >
-                            <div className="flex items-center gap-3.5">
-                              <span
-                                className={`font-mono text-xs font-bold w-8 h-8 rounded-lg inline-flex items-center justify-center shrink-0 border ${
-                                  !isSubmitted && isSelected
-                                    ? 'bg-[#1E40AF] text-white border-[#1E40AF]'
-                                    : isSubmitted && isCorrectOpt
-                                    ? 'bg-[#047857] text-white border-[#047857]'
-                                    : isSubmitted && isSelected && !isCorrectOpt
-                                    ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
-                                    : 'bg-slate-50 text-slate-700 border-[#E2E8F0]'
-                                }`}
-                              >
-                                {opt.id}
-                              </span>
-                              <span className="font-english text-base font-medium leading-snug">
-                                {opt.text}
-                              </span>
-                            </div>
-
-                            {isSubmitted && isCorrectOpt && (
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#047857] shrink-0">
-                                <CheckCircle2 className="w-4 h-4" />
-                                <span>Đúng</span>
-                              </span>
-                            )}
-                            {isSubmitted && isSelected && !isCorrectOpt && (
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#B91C1C] shrink-0">
-                                <XCircle className="w-4 h-4" />
-                                <span>Bạn chọn</span>
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    <div className="space-y-2.5">
-                      <p className="font-english text-lg sm:text-[19px] font-medium text-slate-900 whitespace-pre-wrap leading-relaxed">
-                        {currentQuestion.prompt}
-                      </p>
-                      {renderTranslationToggle()}
-                    </div>
-                    <div>
-                      <label htmlFor="rewrite-answer" className="sr-only">
-                        Câu viết lại của bạn
-                      </label>
-                      <textarea
-                        id="rewrite-answer"
-                        rows={3}
-                        disabled={isSubmitted}
-                        readOnly={isSubmitted}
-                        placeholder="Nhập câu viết lại hoàn chỉnh (nhấn Enter để chấm bài, Shift+Enter để xuống dòng)..."
-                        value={userAnswerRewrite}
-                        onChange={(e) => {
-                          if (isSubmitted) return;
-                          const nextVal = e.target.value;
-                          setUserAnswerRewrite(nextVal);
-                          updateDraftForCurrentQuestion(nextVal);
-                        }}
-                        className={`w-full min-h-[112px] rounded-xl border p-4 font-english text-base leading-relaxed transition-colors duration-150 focus:outline-none focus:ring-2 ${
-                          isSubmitted
-                            ? lastResult?.isCorrect
-                              ? 'border-[#047857] bg-[#ECFDF5] text-[#065F46]'
-                              : 'border-[#B91C1C] bg-[#FEF2F2] text-[#991B1B]'
-                            : 'border-slate-300 bg-[#F8FAFC] text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-[#1E40AF] focus:ring-[#1E40AF]/20'
+                        title={showTranslation ? 'Ẩn bản dịch tiếng Việt' : 'Dịch nghĩa câu hỏi'}
+                        onClick={handleToggleTranslation}
+                        className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 es-pressable ${
+                          showTranslation
+                            ? 'border-es-pastel-lavender-fg/25 bg-es-pastel-lavender text-es-pastel-lavender-fg'
+                            : 'border-es-border-hairline bg-es-surface-inset text-es-ink-muted hover:text-es-pastel-lavender-fg hover:bg-es-pastel-lavender/65'
                         }`}
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
+                      >
+                        <Languages className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Dịch</span>
+                      </button>
 
-              {/* Submit Action Bar Hint (Action moved to sticky bottom bar) */}
-              {!isSubmitted ? (
-                <div className="pt-4 border-t border-[#E2E8F0]">
-                  <p className="text-xs text-slate-500 text-center sm:text-left">
-                    Mẹo: Nhấn <kbd className="font-mono font-semibold text-slate-700 px-1.5 py-0.5 bg-slate-100 border border-[#E2E8F0] rounded">Enter</kbd> để kiểm tra nhanh
-                  </p>
-                </div>
-              ) : (
-                /* Post-Submission Feedback + 2 Separated Explanation Layers */
-                <div className="space-y-6 pt-5 border-t border-[#E2E8F0]">
-                  {/* Grading Verdict Banner */}
-                  <div
-                    role="status"
-                    className={`p-4 rounded-xl border flex items-start gap-3 ${
-                      lastResult?.isCorrect
-                        ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
-                        : 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
-                    }`}
-                  >
-                    {lastResult?.isCorrect ? (
-                      <CheckCircle2 className="w-5 h-5 text-[#047857] shrink-0 mt-0.5" />
-                    ) : (
-                      <XCircle className="w-5 h-5 text-[#B91C1C] shrink-0 mt-0.5" />
-                    )}
-                    <div className="space-y-0.5">
-                      <p className="text-sm font-bold">
-                        {lastResult?.isCorrect
-                          ? 'Chính xác'
-                          : 'Chưa chính xác'}
-                      </p>
-                      <p className="text-xs opacity-90">
-                        {lastResult?.isCorrect
-                          ? 'Kết quả đã được ghi nhận vào lịch sử luyện tập của bạn.'
-                          : 'Câu này đã được đưa vào danh sách Ôn tập câu sai. Xem chi tiết giải thích bên dưới.'}
-                      </p>
+                      <button
+                        type="button"
+                        aria-label={
+                          bookmarkedSet.has(currentQuestion.id)
+                            ? 'Bỏ lưu câu hỏi này'
+                            : 'Lưu câu hỏi này để xem lại'
+                        }
+                        aria-pressed={bookmarkedSet.has(currentQuestion.id)}
+                        title={
+                          bookmarkedSet.has(currentQuestion.id)
+                            ? 'Bỏ lưu câu hỏi này'
+                            : 'Lưu câu hỏi này'
+                        }
+                        onClick={handleToggleCurrentBookmark}
+                        className={`min-w-[44px] min-h-[44px] w-11 h-11 inline-flex items-center justify-center rounded-xl border shrink-0 es-pressable ${
+                          bookmarkedSet.has(currentQuestion.id)
+                            ? 'bg-es-pastel-peach border-es-pastel-peach-fg/20 text-es-pastel-peach-fg'
+                            : 'bg-es-surface-inset/70 border-es-border-hairline text-es-ink-subtle hover:text-es-pastel-peach-fg hover:bg-es-pastel-peach/60'
+                        }`}
+                      >
+                        <Star
+                          className={`w-5 h-5 transition-transform duration-150 ${
+                            bookmarkedSet.has(currentQuestion.id)
+                              ? 'fill-es-pastel-peach-fg text-es-pastel-peach-fg'
+                              : ''
+                          }`}
+                        />
+                      </button>
                     </div>
                   </div>
 
-                  {/* KHỐI 1: Giải thích theo giáo trình Mai Lan Hương (Tĩnh từ JSON) */}
-                  <section className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-5 sm:p-6 space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
-                      <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                        <BookOpen className="w-4 h-4 text-[#1E40AF] shrink-0" />
-                        <span>Giải thích theo giáo trình Mai Lan Hương</span>
-                      </h3>
-                      <span className="text-xs text-slate-500 font-mono">
-                        Dữ liệu tĩnh · Offline
-                      </span>
-                    </div>
+                  {/* Exercise Body by Type */}
+                  <div>
+                    {currentQuestion.type === 'fill_blank' ? (
+                      renderInlineFillBlankPrompt(currentQuestion)
+                    ) : currentQuestion.type === 'mcq' ? (
+                      <div className="space-y-5">
+                        <div className="space-y-3">
+                          <p className="font-english text-lg sm:text-[19px] font-medium text-es-ink whitespace-pre-wrap leading-relaxed">
+                            {currentQuestion.prompt}
+                          </p>
+                          {renderTranslationPanel()}
+                        </div>
 
-                    <p className="text-sm text-slate-700 leading-relaxed">
-                      {currentQuestion.explanation}
-                    </p>
-
-                    {currentQuestion.type === 'mcq' && currentQuestion.optionExplanations && (
-                      <div className="space-y-2.5 pt-3 border-t border-[#E2E8F0]">
-                        <p className="text-xs font-semibold text-slate-600">
-                          Phân tích từng phương án
-                        </p>
-                        <div className="space-y-2">
+                        <div className="space-y-2.5" role="radiogroup" aria-label="Các phương án trả lời">
                           {(currentQuestion.options ?? []).map((opt) => {
+                            const isSelected = userAnswerMCQ === opt.id;
                             const isCorrectOpt = opt.id === currentQuestion.correctOptionId;
-                            const isUserPick = opt.id === userAnswerMCQ;
+
+                            let stateClasses =
+                              'border-es-border-hairline bg-es-surface text-es-ink hover:border-es-ink-subtle/40 hover:bg-es-surface-inset/60';
+
+                            if (!isSubmitted && isSelected) {
+                              stateClasses =
+                                'border-es-cta bg-es-surface-inset text-es-ink ring-1 ring-es-cta';
+                            } else if (isSubmitted && isCorrectOpt) {
+                              stateClasses =
+                                'border-es-pastel-mint-fg/35 bg-es-pastel-mint text-es-pastel-mint-fg';
+                            } else if (isSubmitted && isSelected && !isCorrectOpt) {
+                              stateClasses =
+                                'border-es-pastel-rose-fg/35 bg-es-pastel-rose text-es-pastel-rose-fg';
+                            } else if (isSubmitted) {
+                              stateClasses =
+                                'border-es-border-hairline bg-es-surface-inset/45 text-es-ink-subtle';
+                            }
+
                             return (
-                              <div
+                              <button
+                                type="button"
                                 key={opt.id}
-                                className={`p-3.5 rounded-lg border text-sm leading-relaxed ${
-                                  isCorrectOpt
-                                    ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
-                                    : isUserPick
-                                    ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
-                                    : 'bg-white border-[#E2E8F0] text-slate-700'
-                                }`}
+                                role="radio"
+                                aria-checked={isSelected}
+                                disabled={isSubmitted}
+                                onClick={() => {
+                                  if (isSubmitted) return;
+                                  setUserAnswerMCQ(opt.id);
+                                  updateDraftForCurrentQuestion(opt.id);
+                                }}
+                                className={`w-full min-h-[52px] text-left px-4 py-3.5 rounded-xl border flex items-center justify-between gap-4 ${
+                                  !isSubmitted ? 'es-pressable cursor-pointer' : 'cursor-default transition-colors duration-150'
+                                } ${stateClasses}`}
                               >
-                                <div className="flex flex-wrap items-center gap-2 mb-1">
-                                  {isCorrectOpt ? (
-                                    <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0" />
-                                  ) : (
-                                    <XCircle className="w-4 h-4 text-[#B91C1C] shrink-0" />
-                                  )}
-                                  <span className="font-mono text-xs font-bold">
-                                    {opt.id}.
+                                <div className="flex items-center gap-3.5">
+                                  <span
+                                    className={`font-mono text-xs font-bold w-8 h-8 rounded-lg inline-flex items-center justify-center shrink-0 border ${
+                                      !isSubmitted && isSelected
+                                        ? 'bg-es-cta text-es-cta-fg border-es-cta'
+                                        : isSubmitted && isCorrectOpt
+                                        ? 'bg-es-pastel-mint-fg text-es-surface border-es-pastel-mint-fg'
+                                        : isSubmitted && isSelected && !isCorrectOpt
+                                        ? 'bg-es-pastel-rose-fg text-es-surface border-es-pastel-rose-fg'
+                                        : 'bg-es-surface-inset text-es-ink-muted border-es-border-hairline'
+                                    }`}
+                                  >
+                                    {opt.id}
                                   </span>
-                                  <span className="font-english font-semibold">
+                                  <span className="font-english text-base font-medium leading-relaxed">
                                     {opt.text}
                                   </span>
-                                  <span className="text-xs font-semibold">
-                                    — {isCorrectOpt ? 'Đáp án đúng' : isUserPick ? 'Sai (Bạn đã chọn)' : 'Phương án nhiễu'}
-                                  </span>
                                 </div>
-                                <p className="text-xs sm:text-sm pl-6 opacity-95">
-                                  {currentQuestion.optionExplanations?.[opt.id] ?? ''}
-                                </p>
-                              </div>
+
+                                {isSubmitted && isCorrectOpt && (
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-es-pastel-mint-fg shrink-0">
+                                    <CheckCircle2 className="w-4 h-4" />
+                                    <span>Đúng</span>
+                                  </span>
+                                )}
+                                {isSubmitted && isSelected && !isCorrectOpt && (
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-es-pastel-rose-fg shrink-0">
+                                    <XCircle className="w-4 h-4" />
+                                    <span>Bạn chọn</span>
+                                  </span>
+                                )}
+                              </button>
                             );
                           })}
                         </div>
                       </div>
-                    )}
-
-                    {currentQuestion.type === 'fill_blank' && (
-                      <div className="space-y-2 pt-3 border-t border-[#E2E8F0]">
-                        <p className="text-xs font-semibold text-slate-600">
-                          Đáp án chấp nhận cho từng ô trống
-                        </p>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          {[...(currentQuestion.blanks ?? [])]
-                            .sort((a, b) => a.index - b.index)
-                            .map((b, idx) => {
-                              const ok = Boolean(lastResult?.blankResults?.[idx]);
-                              return (
-                                <div
-                                  key={b.index}
-                                  className={`p-3 rounded-lg border text-sm ${
-                                    ok
-                                      ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
-                                      : 'bg-white border-[#E2E8F0] text-slate-800'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between text-xs font-semibold mb-1">
-                                    <span className="font-mono">Ô trống {b.index}</span>
-                                    <span className={ok ? 'text-[#047857]' : 'text-[#B91C1C]'}>
-                                      {ok ? 'Khớp' : 'Cần sửa'}
-                                    </span>
-                                  </div>
-                                  <p className="font-english font-semibold text-slate-900">
-                                    {b.acceptedAnswers.join('  /  ')}
-                                  </p>
-                                </div>
-                              );
-                            })}
-                        </div>
-                      </div>
-                    )}
-
-                    {currentQuestion.type === 'rewrite' && (
-                      <div className="space-y-2 pt-3 border-t border-[#E2E8F0]">
-                        <p className="text-xs font-semibold text-slate-600">
-                          Các câu đáp án chuẩn
-                        </p>
-                        <ul className="space-y-1.5 bg-white border border-[#E2E8F0] rounded-lg p-3.5">
-                          {(currentQuestion.acceptedAnswers ?? []).map((ans, i) => (
-                            <li
-                              key={i}
-                              className="font-english text-sm font-medium text-[#047857] flex items-start gap-2"
-                            >
-                              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                              <span>{ans}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                  </section>
-
-                  {/* KHỐI 2: Đánh giá lỗi sai bằng AI (3.1/3.5) — Tách biệt hoàn toàn khỏi Khối 1 */}
-                  <section className="pt-2 space-y-4">
-                    {!showAiPanel ? (
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-white border border-dashed border-slate-300">
-                        <div className="space-y-0.5">
-                          <p className="text-sm font-semibold text-slate-900">
-                            Cần phân tích sâu hơn lỗi sai cá nhân?
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            Chỉ gọi Gemini API khi bạn bấm nút, giữ tiết kiệm hạn mức.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleAskAI()}
-                          className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white border-2 border-[#1E40AF] text-[#1E40AF] hover:bg-[#EFF6FF] text-sm font-semibold whitespace-nowrap shrink-0 transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-2"
-                        >
-                          <MessageSquareText className="w-4 h-4" />
-                          <span>Đánh giá lỗi sai bằng AI (3.1/3.5)</span>
-                        </button>
-                      </div>
                     ) : (
-                      <div className="bg-white border border-[#CBD5E1] rounded-xl p-5 sm:p-6 space-y-4">
-                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
-                          <h3 className="text-sm font-bold text-[#1E40AF] flex items-center gap-2">
-                            <MessageSquareText className="w-4 h-4 shrink-0" />
-                            <span>Đánh giá lỗi sai bằng AI (3.1/3.5)</span>
+                      <div className="space-y-4">
+                        <div className="space-y-3">
+                          <p className="font-english text-lg sm:text-[19px] font-medium text-es-ink whitespace-pre-wrap leading-relaxed">
+                            {currentQuestion.prompt}
+                          </p>
+                          {renderTranslationPanel()}
+                        </div>
+                        <div>
+                          <label htmlFor="rewrite-answer" className="sr-only">
+                            Câu viết lại của bạn
+                          </label>
+                          <textarea
+                            id="rewrite-answer"
+                            rows={3}
+                            disabled={isSubmitted}
+                            readOnly={isSubmitted}
+                            placeholder="Nhập câu viết lại hoàn chỉnh (nhấn Enter để chấm bài, Shift+Enter để xuống dòng)..."
+                            value={userAnswerRewrite}
+                            onChange={(e) => {
+                              if (isSubmitted) return;
+                              const nextVal = e.target.value;
+                              setUserAnswerRewrite(nextVal);
+                              updateDraftForCurrentQuestion(nextVal);
+                            }}
+                            className={`w-full min-h-[112px] rounded-xl border p-4 font-english text-base leading-relaxed transition-colors duration-150 focus:outline-none focus:ring-2 ${
+                              isSubmitted
+                                ? lastResult?.isCorrect
+                                  ? 'border-es-pastel-mint-fg/40 bg-es-pastel-mint text-es-pastel-mint-fg'
+                                  : 'border-es-pastel-rose-fg/40 bg-es-pastel-rose text-es-pastel-rose-fg'
+                                : 'border-es-border-hairline bg-es-surface-inset/60 text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:border-es-cta focus:ring-es-cta/15'
+                            }`}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Submit Action Bar Hint (Desktop only) */}
+                  {!isSubmitted ? (
+                    <div className="hidden md:flex items-center pt-4 border-t border-es-border-hairline">
+                      <p className="text-xs text-es-ink-subtle text-left">
+                        Mẹo: Nhấn{' '}
+                        <kbd className="font-mono font-semibold text-es-ink-muted px-1.5 py-0.5 bg-es-surface-inset border border-es-border-hairline rounded">
+                          Enter
+                        </kbd>{' '}
+                        để kiểm tra nhanh
+                      </p>
+                    </div>
+                  ) : (
+                    /* Post-Submission 2 Separated Explanation Layers (Verdict merged into Layer 1) */
+                    <div className="space-y-5 pt-5 border-t border-es-border-hairline">
+                      {/* KHỐI 1: Trạng thái Đúng/Sai + Giải thích giáo trình Mai Lan Hương */}
+                      <section
+                        role="status"
+                        className={`rounded-2xl border p-5 sm:p-6 space-y-4 ${
+                          lastResult?.isCorrect
+                            ? 'bg-es-pastel-mint/55 border-es-pastel-mint-fg/20'
+                            : 'bg-es-pastel-rose/55 border-es-pastel-rose-fg/20'
+                        }`}
+                      >
+                        <div
+                          className={`flex flex-wrap items-center justify-between gap-2 pb-3 border-b ${
+                            lastResult?.isCorrect
+                              ? 'border-es-pastel-mint-fg/15'
+                              : 'border-es-pastel-rose-fg/15'
+                          }`}
+                        >
+                          <h3
+                            className={`text-sm font-bold flex items-center gap-1.5 ${
+                              lastResult?.isCorrect
+                                ? 'text-es-pastel-mint-fg'
+                                : 'text-es-pastel-rose-fg'
+                            }`}
+                          >
+                            <span>
+                              {lastResult?.isCorrect
+                                ? '✓ Chính xác · Giải thích giáo trình'
+                                : '✕ Chưa chính xác · Giải thích giáo trình'}
+                            </span>
                           </h3>
-                          <span className="text-xs font-mono text-slate-500">
-                            {aiLoading ? 'Đang phản hồi...' : 'Hỏi đáp trực tiếp'}
+                          <span className="text-xs text-es-ink-subtle font-mono">
+                            Dữ liệu tĩnh · Offline
                           </span>
                         </div>
 
-                        {/* Chat Messages + Smooth Loading Skeleton */}
-                        <div className="space-y-3">
-                          {aiChatHistory.map((msg, idx) => (
-                            <div
-                              key={idx}
-                              className={`rounded-xl p-4 text-sm leading-relaxed ${
-                                msg.role === 'user'
-                                  ? 'bg-[#EFF6FF] border border-[#BFDBFE] text-[#1E3A8A] ml-6 whitespace-pre-wrap'
-                                  : 'bg-[#F8FAFC] border border-[#E2E8F0] text-slate-800'
-                              }`}
-                            >
-                              <p className="text-xs font-semibold mb-1.5 text-slate-500">
-                                {msg.role === 'user' ? 'Câu hỏi của bạn' : 'Phân tích từ gia sư AI'}
-                              </p>
-                              {msg.role === 'user' ? (
-                                <div>{msg.content}</div>
-                              ) : (
-                                <FormattedAiText content={msg.content} />
-                              )}
-                            </div>
+                        <div className="space-y-2 text-sm sm:text-[15px] text-es-ink leading-relaxed">
+                          {formatStaticExplanation(currentQuestion.explanation).map((line, idx) => (
+                            <p key={idx}>{line}</p>
                           ))}
+                        </div>
 
-                          {!aiLoading && aiChatHistory.length === 0 && aiResponse && (
-                            <div
-                              className={`rounded-xl p-4 text-sm leading-relaxed border ${
-                                aiResponse.startsWith('Lỗi:')
-                                  ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B] whitespace-pre-wrap'
-                                  : 'bg-[#F8FAFC] border-[#E2E8F0] text-slate-800'
-                              }`}
+                        {currentQuestion.type === 'mcq' && currentQuestion.optionExplanations && (
+                          <div
+                            className={`space-y-2.5 pt-3 border-t ${
+                              lastResult?.isCorrect
+                                ? 'border-es-pastel-mint-fg/15'
+                                : 'border-es-pastel-rose-fg/15'
+                            }`}
+                          >
+                            <p className="text-xs font-semibold text-es-ink-muted">
+                              Phân tích từng phương án
+                            </p>
+                            <div className="space-y-2">
+                              {(currentQuestion.options ?? []).map((opt) => {
+                                const isCorrectOpt = opt.id === currentQuestion.correctOptionId;
+                                const isUserPick = opt.id === userAnswerMCQ;
+                                return (
+                                  <div
+                                    key={opt.id}
+                                    className={`p-3.5 rounded-xl border text-sm leading-relaxed ${
+                                      isCorrectOpt
+                                        ? 'bg-es-pastel-mint border-es-pastel-mint-fg/25 text-es-pastel-mint-fg'
+                                        : isUserPick
+                                        ? 'bg-es-pastel-rose border-es-pastel-rose-fg/25 text-es-pastel-rose-fg'
+                                        : 'bg-es-surface/90 border-es-border-hairline text-es-ink-muted'
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-center gap-2 mb-1">
+                                      {isCorrectOpt ? (
+                                        <CheckCircle2 className="w-4 h-4 text-es-pastel-mint-fg shrink-0" />
+                                      ) : (
+                                        <XCircle className="w-4 h-4 text-es-pastel-rose-fg shrink-0" />
+                                      )}
+                                      <span className="font-mono text-xs font-bold">
+                                        {opt.id}.
+                                      </span>
+                                      <span className="font-english font-semibold text-es-ink">
+                                        {opt.text}
+                                      </span>
+                                      <span className="text-xs font-semibold">
+                                        — {isCorrectOpt ? 'Đáp án đúng' : isUserPick ? 'Sai (Bạn đã chọn)' : 'Phương án nhiễu'}
+                                      </span>
+                                    </div>
+                                    <p className="text-xs sm:text-sm pl-6 opacity-95">
+                                      {currentQuestion.optionExplanations?.[opt.id] ?? ''}
+                                    </p>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {currentQuestion.type === 'fill_blank' && (
+                          <div
+                            className={`space-y-2 pt-3 border-t ${
+                              lastResult?.isCorrect
+                                ? 'border-es-pastel-mint-fg/15'
+                                : 'border-es-pastel-rose-fg/15'
+                            }`}
+                          >
+                            <p className="text-xs font-semibold text-es-ink-muted">
+                              Đáp án chấp nhận cho từng ô trống
+                            </p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              {[...(currentQuestion.blanks ?? [])]
+                                .sort((a, b) => a.index - b.index)
+                                .map((b, idx) => {
+                                  const ok = Boolean(lastResult?.blankResults?.[idx]);
+                                  return (
+                                    <div
+                                      key={b.index}
+                                      className={`p-3 rounded-xl border text-sm ${
+                                        ok
+                                          ? 'bg-es-pastel-mint border-es-pastel-mint-fg/25 text-es-pastel-mint-fg'
+                                          : 'bg-es-surface/90 border-es-border-hairline text-es-ink'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between text-xs font-semibold mb-1">
+                                        <span className="font-mono tabular-nums">Ô trống {b.index}</span>
+                                        <span
+                                          className={
+                                            ok ? 'text-es-pastel-mint-fg' : 'text-es-pastel-rose-fg'
+                                          }
+                                        >
+                                          {ok ? 'Khớp' : 'Cần sửa'}
+                                        </span>
+                                      </div>
+                                      <p className="font-english font-semibold text-es-ink">
+                                        {b.acceptedAnswers.join('  /  ')}
+                                      </p>
+                                    </div>
+                                  );
+                                })}
+                            </div>
+                          </div>
+                        )}
+
+                        {currentQuestion.type === 'rewrite' && (
+                          <div
+                            className={`space-y-2 pt-3 border-t ${
+                              lastResult?.isCorrect
+                                ? 'border-es-pastel-mint-fg/15'
+                                : 'border-es-pastel-rose-fg/15'
+                            }`}
+                          >
+                            <p className="text-xs font-semibold text-es-ink-muted">
+                              Các câu đáp án chuẩn
+                            </p>
+                            <ul className="space-y-1.5 bg-es-surface/90 border border-es-border-hairline rounded-xl p-3.5">
+                              {(currentQuestion.acceptedAnswers ?? []).map((ans, i) => (
+                                <li
+                                  key={i}
+                                  className="font-english text-sm font-medium text-es-pastel-mint-fg flex items-start gap-2"
+                                >
+                                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                                  <span>{ans}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </section>
+
+                      {/* KHỐI 2: Đánh giá lỗi sai bằng AI (Pastel Lavender) */}
+                      <section className="space-y-4">
+                        {!showAiPanel ? (
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 sm:p-5 rounded-2xl bg-es-pastel-lavender/65 border border-es-pastel-lavender-fg/15">
+                            <div className="space-y-0.5">
+                              <p className="text-sm font-semibold text-es-pastel-lavender-fg">
+                                Cần phân tích sâu hơn lỗi sai cá nhân?
+                              </p>
+                              <p className="text-xs text-es-ink-muted">
+                                Chỉ gọi Gemini API khi bạn bấm nút, giữ tiết kiệm hạn mức.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleAskAI()}
+                              className="min-h-[44px] px-4 py-2.5 rounded-xl bg-es-surface border border-es-pastel-lavender-fg/25 text-es-pastel-lavender-fg hover:bg-es-pastel-lavender shadow-es-card text-sm font-semibold whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-2 es-pressable"
                             >
-                              {aiResponse.startsWith('Lỗi:') ? (
-                                aiResponse
-                              ) : (
-                                <FormattedAiText content={aiResponse} />
+                              <MessageSquareText className="w-4 h-4 shrink-0" />
+                              <span>Đánh giá lỗi sai bằng AI (3.1/3.5)</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="bg-es-pastel-lavender/55 border border-es-pastel-lavender-fg/20 rounded-2xl p-5 sm:p-6 space-y-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-es-pastel-lavender-fg/15">
+                              <h3 className="text-sm font-bold text-es-pastel-lavender-fg flex items-center gap-2">
+                                <MessageSquareText className="w-4 h-4 shrink-0" />
+                                <span>Đánh giá lỗi sai bằng AI (3.1/3.5)</span>
+                              </h3>
+                              <span className="text-xs font-mono text-es-pastel-lavender-fg/80">
+                                {aiLoading ? 'Đang phản hồi...' : 'Hỏi đáp trực tiếp'}
+                              </span>
+                            </div>
+
+                            {/* Chat Messages + Smooth Loading Skeleton */}
+                            <div className="space-y-3">
+                              {aiChatHistory.map((msg, idx) => (
+                                <div
+                                  key={idx}
+                                  className={`rounded-xl p-4 text-sm leading-relaxed border ${
+                                    msg.role === 'user'
+                                      ? 'bg-es-surface border-es-pastel-lavender-fg/20 text-es-ink ml-6 whitespace-pre-wrap'
+                                      : 'bg-es-surface border-es-border-hairline text-es-ink'
+                                  }`}
+                                >
+                                  <p className="text-xs font-semibold mb-1.5 text-es-pastel-lavender-fg">
+                                    {msg.role === 'user' ? 'Câu hỏi của bạn' : 'Phân tích từ gia sư AI'}
+                                  </p>
+                                  {msg.role === 'user' ? (
+                                    <div>{msg.content}</div>
+                                  ) : (
+                                    <FormattedAiText content={msg.content} className="text-es-ink" />
+                                  )}
+                                </div>
+                              ))}
+
+                              {!aiLoading && aiChatHistory.length === 0 && aiResponse && (
+                                <div
+                                  className={`rounded-xl p-4 text-sm leading-relaxed border ${
+                                    aiResponse.startsWith('Lỗi:')
+                                      ? 'bg-es-pastel-rose border-es-pastel-rose-fg/25 text-es-pastel-rose-fg whitespace-pre-wrap'
+                                      : 'bg-es-surface border-es-border-hairline text-es-ink'
+                                  }`}
+                                >
+                                  {aiResponse.startsWith('Lỗi:') ? (
+                                    aiResponse
+                                  ) : (
+                                    <FormattedAiText content={aiResponse} className="text-es-ink" />
+                                  )}
+                                </div>
+                              )}
+
+                              {aiLoading && (
+                                <div
+                                  className="bg-es-surface/90 border border-es-border-hairline rounded-xl p-4 space-y-3"
+                                  aria-busy="true"
+                                  aria-label="Đang tải phân tích từ AI"
+                                >
+                                  <div className="h-3.5 w-36 bg-es-pastel-lavender rounded animate-pulse" />
+                                  <div className="space-y-2">
+                                    <div className="h-3 w-full bg-es-pastel-lavender/80 rounded animate-pulse" />
+                                    <div className="h-3 w-11/12 bg-es-pastel-lavender/80 rounded animate-pulse" />
+                                    <div className="h-3 w-4/5 bg-es-pastel-lavender/80 rounded animate-pulse" />
+                                  </div>
+                                  <div className="pt-1 space-y-2">
+                                    <div className="h-3 w-5/6 bg-es-pastel-lavender/80 rounded animate-pulse" />
+                                    <div className="h-3 w-2/3 bg-es-pastel-lavender/80 rounded animate-pulse" />
+                                  </div>
+                                </div>
                               )}
                             </div>
-                          )}
 
-                          {aiLoading && (
-                            <div
-                              className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-4 space-y-3"
-                              aria-busy="true"
-                              aria-label="Đang tải phân tích từ AI"
-                            >
-                              <div className="h-3.5 w-36 bg-slate-200 rounded animate-pulse" />
-                              <div className="space-y-2">
-                                <div className="h-3 w-full bg-slate-200 rounded animate-pulse" />
-                                <div className="h-3 w-11/12 bg-slate-200 rounded animate-pulse" />
-                                <div className="h-3 w-4/5 bg-slate-200 rounded animate-pulse" />
-                              </div>
-                              <div className="pt-1 space-y-2">
-                                <div className="h-3 w-5/6 bg-slate-200 rounded animate-pulse" />
-                                <div className="h-3 w-2/3 bg-slate-200 rounded animate-pulse" />
-                              </div>
+                            {/* Follow-up Question Input */}
+                            <div className="flex items-center gap-2 pt-1">
+                              <input
+                                type="text"
+                                data-ai-input="true"
+                                placeholder="Đặt câu hỏi thêm về điểm ngữ pháp này..."
+                                value={aiPrompt}
+                                onChange={(e) => setAiPrompt(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (
+                                    e.key === 'Enter' &&
+                                    !e.nativeEvent.isComposing &&
+                                    aiPrompt.trim() &&
+                                    !aiLoading
+                                  ) {
+                                    e.preventDefault();
+                                    void handleAskAI(aiPrompt);
+                                  }
+                                }}
+                                className="flex-1 min-h-[44px] bg-es-surface border border-es-border-hairline rounded-xl px-4 py-2 text-sm text-es-ink placeholder:text-es-ink-subtle focus:outline-none focus:border-es-pastel-lavender-fg focus:ring-2 focus:ring-es-pastel-lavender-fg/20"
+                              />
+                              <button
+                                type="button"
+                                aria-label="Gửi câu hỏi cho AI"
+                                disabled={aiLoading || !aiPrompt.trim()}
+                                onClick={() => void handleAskAI(aiPrompt)}
+                                className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-es-pastel-lavender-fg hover:opacity-90 disabled:bg-es-surface-inset disabled:text-es-ink-subtle disabled:cursor-not-allowed text-es-surface text-sm font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 es-pressable"
+                              >
+                                <Send className="w-4 h-4" />
+                                <span className="hidden sm:inline">Gửi</span>
+                              </button>
                             </div>
-                          )}
-                        </div>
+                          </div>
+                        )}
+                      </section>
 
-                        {/* Follow-up Question Input */}
-                        <div className="flex items-center gap-2 pt-2">
-                          <input
-                            type="text"
-                            data-ai-input="true"
-                            placeholder="Đặt câu hỏi thêm về điểm ngữ pháp này..."
-                            value={aiPrompt}
-                            onChange={(e) => setAiPrompt(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !e.nativeEvent.isComposing && aiPrompt.trim() && !aiLoading) {
-                                e.preventDefault();
-                                void handleAskAI(aiPrompt);
-                              }
-                            }}
-                            className="flex-1 min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
-                          />
-                          <button
-                            type="button"
-                            aria-label="Gửi câu hỏi cho AI"
-                            disabled={aiLoading || !aiPrompt.trim()}
-                            onClick={() => void handleAskAI(aiPrompt)}
-                            className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-1.5 shrink-0"
-                          >
-                            <Send className="w-4 h-4" />
-                            <span className="hidden sm:inline">Gửi</span>
-                          </button>
-                        </div>
+                      {/* Next Question Hint (Desktop only) */}
+                      <div className="hidden md:flex items-center pt-4 border-t border-es-border-hairline">
+                        <p className="text-xs text-es-ink-subtle text-left">
+                          Nhấn{' '}
+                          <kbd className="font-mono font-semibold text-es-ink-muted px-1.5 py-0.5 bg-es-surface-inset border border-es-border-hairline rounded">
+                            Enter
+                          </kbd>{' '}
+                          để sang câu tiếp theo
+                        </p>
                       </div>
-                    )}
-                  </section>
+                    </div>
+                  )}
+                </article>
+              </>
+            )}
+            </div>
 
-                  {/* Next Question Hint */}
-                  <div className="pt-4 border-t border-[#E2E8F0]">
-                    <p className="text-xs text-slate-500 text-center sm:text-left">
-                      Nhấn <kbd className="font-mono font-semibold text-slate-700 px-1.5 py-0.5 bg-slate-100 border border-[#E2E8F0] rounded">Enter</kbd> để sang câu tiếp theo
-                    </p>
+            {!showCompletionSummary && filteredQuestionIndices.length > 0 && (
+              /* Sticky Bottom Action Bar (z-[60] + safe-area-inset-bottom) */
+              <div className="mt-auto sticky bottom-0 sm:bottom-3 z-[60] -mx-4 sm:mx-0 bg-es-surface/95 backdrop-blur-md border-t border-es-border-hairline sm:border sm:rounded-2xl shadow-es-float pb-[env(safe-area-inset-bottom)]">
+                  <div className="max-w-3xl mx-auto px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2">
+                    {/* Left: Previous Question (←) */}
+                    <button
+                      type="button"
+                      aria-label="Câu trước"
+                      title="Câu trước"
+                      disabled={!canGoPrev}
+                      onClick={handlePrevQuestion}
+                      className="min-w-[44px] min-h-[44px] w-11 h-11 rounded-xl bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center justify-center shrink-0 es-pressable"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                    </button>
+
+                    {/* Center: Compact 2-Button Reset Cluster */}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {practiceSummaryStats.wrongCount > 0 && (
+                        <button
+                          type="button"
+                          aria-label={`Làm lại ${practiceSummaryStats.wrongCount} câu sai`}
+                          title={`Làm lại câu sai (${practiceSummaryStats.wrongCount})`}
+                          onClick={() => setShowResetWrongConfirmModal(true)}
+                          className="relative min-w-[44px] min-h-[44px] w-11 h-11 rounded-xl bg-es-pastel-rose text-es-pastel-rose-fg border border-es-pastel-rose-fg/15 hover:brightness-95 inline-flex items-center justify-center shrink-0 es-pressable"
+                        >
+                          <RotateCcw className="w-4 h-4 shrink-0" />
+                          <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-es-pastel-rose-fg text-es-surface font-mono tabular-nums text-[10px] font-bold leading-none inline-flex items-center justify-center">
+                            {practiceSummaryStats.wrongCount}
+                          </span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        aria-label="Làm lại toàn bộ bài từ câu 1"
+                        title="Làm lại tất cả từ câu 1"
+                        onClick={() => setShowResetConfirmModal(true)}
+                        className="min-w-[44px] min-h-[44px] w-11 h-11 rounded-xl bg-es-surface-inset text-es-ink-muted hover:text-es-ink hover:bg-es-border-hairline/40 inline-flex items-center justify-center shrink-0 es-pressable"
+                      >
+                        <RefreshCw className="w-4 h-4 shrink-0" />
+                      </button>
+                    </div>
+
+                    {/* Right: Primary Action (Kiểm tra / Câu tiếp →) */}
+                    {!isSubmitted ? (
+                      <button
+                        type="button"
+                        disabled={!canSubmitCurrent}
+                        onClick={() => void handleCheckAnswer()}
+                        className="min-h-[44px] px-4 sm:px-5 rounded-xl bg-es-cta hover:opacity-90 disabled:bg-es-surface-inset disabled:text-es-ink-subtle disabled:cursor-not-allowed text-es-cta-fg text-sm font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 es-pressable"
+                      >
+                        <Check className="w-4 h-4 shrink-0" />
+                        <span>Kiểm tra</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleNextQuestion}
+                        className="min-h-[44px] px-4 sm:px-5 rounded-xl bg-es-pastel-mint-fg hover:opacity-95 text-es-surface text-sm font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 es-pressable"
+                      >
+                        <span>{hasNextInFilter ? 'Câu tiếp' : 'Tổng kết'}</span>
+                        <ArrowRight className="w-4 h-4 shrink-0" />
+                      </button>
+                    )}
                   </div>
                 </div>
-              )}
-            </article>
-
-            {/* Sticky Bottom Action Bar */}
-            <div className="sticky bottom-0 z-20 bg-white/95 backdrop-blur border-t border-slate-200 shadow-lg py-3 px-4 sm:px-6 pb-[env(safe-area-inset-bottom)] rounded-xl">
-              <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
-                <button
-                  type="button"
-                  disabled={!canGoPrev}
-                  onClick={handlePrevQuestion}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-sm font-semibold transition-all inline-flex items-center gap-1.5 shrink-0"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                  <span className="hidden sm:inline">Câu trước</span>
-                </button>
-
-                <div className="text-xs text-slate-500 font-mono tabular-nums hidden md:block truncate">
-                  {selectedTopic.topicTitle} ·{' '}
-                  {practiceFilter !== 'all' && filteredQuestionIndices.length > 0 && filteredPosition >= 0
-                    ? `Câu ${currentQuestionIndex + 1} (${filteredPosition + 1}/${filteredQuestionIndices.length})`
-                    : `Câu ${currentQuestionIndex + 1}/${selectedTopic.questions.length}`}
-                </div>
-
-                {!isSubmitted ? (
-                  <button
-                    type="button"
-                    disabled={!canSubmitCurrent}
-                    onClick={() => void handleCheckAnswer()}
-                    className="min-h-[44px] px-6 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E40AF] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-2 shadow-sm"
-                  >
-                    <Check className="w-4 h-4" />
-                    <span>Kiểm tra đáp án</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleNextQuestion}
-                    className="min-h-[44px] px-6 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#047857] focus-visible:ring-offset-2 inline-flex items-center justify-center gap-2 shadow-sm"
-                  >
-                    <span>
-                      {hasNextInFilter ? 'Câu tiếp theo' : 'Xem tổng kết'}
-                    </span>
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            </div>
-              </>
             )}
           </div>
         )}
@@ -2548,18 +2583,18 @@ export default function App() {
           aria-modal="true"
           aria-labelledby="modal-settings-title"
           onClick={() => setActiveToolModal(null)}
-          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-white border border-[#E2E8F0] rounded-2xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl animate-modal-in"
+            className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-es-float animate-modal-in"
           >
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8F0] shrink-0">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-es-border-hairline shrink-0">
               <div>
-                <h2 id="modal-settings-title" className="text-lg font-bold text-slate-900">
+                <h2 id="modal-settings-title" className="text-lg font-bold text-es-ink">
                   Cài đặt AI (API Key &amp; Model)
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-es-ink-subtle mt-0.5">
                   Dùng cho tính năng Đánh giá lỗi sai bằng AI (3.1/3.5), kể cả khi chạy tĩnh.
                 </p>
               </div>
@@ -2567,7 +2602,7 @@ export default function App() {
                 type="button"
                 aria-label="Đóng cài đặt AI"
                 onClick={() => setActiveToolModal(null)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center shrink-0"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center shrink-0 es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -2575,7 +2610,7 @@ export default function App() {
 
             <div className="overflow-y-auto p-6 space-y-5">
               <div className="space-y-1.5">
-                <label htmlFor="gemini-api-key" className="block text-sm font-semibold text-slate-800">
+                <label htmlFor="gemini-api-key" className="block text-sm font-semibold text-es-ink">
                   Gemini API Key cá nhân
                 </label>
                 <input
@@ -2584,15 +2619,15 @@ export default function App() {
                   placeholder="Nhập API Key (AIzaSy...)"
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
-                  className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-900 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                  className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm font-mono text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
                 />
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-es-ink-subtle">
                   Key chỉ lưu cục bộ trong localStorage trên trình duyệt của bạn, không gửi đi bất kỳ đâu ngoài yêu cầu Gemini.
                 </p>
               </div>
 
               <div className="space-y-1.5">
-                <label htmlFor="gemini-model-id" className="block text-sm font-semibold text-slate-800">
+                <label htmlFor="gemini-model-id" className="block text-sm font-semibold text-es-ink">
                   Tùy chỉnh Model ID (tùy chọn)
                 </label>
                 <input
@@ -2601,7 +2636,7 @@ export default function App() {
                   placeholder="Mặc định: gemini-3.1-flash-lite-preview → gemini-3.5-flash-lite"
                   value={modelIdInput}
                   onChange={(e) => setModelIdInput(e.target.value)}
-                  className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm font-mono text-slate-900 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                  className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm font-mono text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
                 />
               </div>
 
@@ -2613,7 +2648,7 @@ export default function App() {
                     setStoredModelId(modelIdInput);
                     setSettingsSavedMessage('Đã lưu cài đặt thành công.');
                   }}
-                  className="flex-1 min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
+                  className="flex-1 min-h-[44px] px-5 py-2.5 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold es-pressable"
                 >
                   Lưu cài đặt
                 </button>
@@ -2626,14 +2661,14 @@ export default function App() {
                     setModelIdInput('');
                     setSettingsSavedMessage('Đã xóa API Key và Model tùy chỉnh.');
                   }}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-white border border-[#FECACA] text-[#B91C1C] hover:bg-[#FEF2F2] text-sm font-semibold transition-all duration-150 active:scale-[0.98]"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-es-pastel-rose/70 hover:bg-es-pastel-rose border border-es-pastel-rose-fg/20 text-es-pastel-rose-fg text-sm font-semibold es-pressable"
                 >
                   Xóa Key
                 </button>
               </div>
 
               {settingsSavedMessage && (
-                <p className="text-sm font-medium text-[#047857]">{settingsSavedMessage}</p>
+                <p className="text-sm font-medium text-es-pastel-mint-fg">{settingsSavedMessage}</p>
               )}
             </div>
           </div>
@@ -2647,18 +2682,18 @@ export default function App() {
           aria-modal="true"
           aria-labelledby="modal-backup-title"
           onClick={() => setActiveToolModal(null)}
-          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-white border border-[#E2E8F0] rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl animate-modal-in"
+            className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-es-float animate-modal-in"
           >
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8F0] shrink-0">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-es-border-hairline shrink-0">
               <div>
-                <h2 id="modal-backup-title" className="text-lg font-bold text-slate-900">
+                <h2 id="modal-backup-title" className="text-lg font-bold text-es-ink">
                   Sao lưu &amp; Phục hồi dữ liệu
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-es-ink-subtle mt-0.5">
                   Xuất/khôi phục toàn bộ chuyên đề, lịch sử điểm, câu đã lưu và tiến trình làm bài.
                 </p>
               </div>
@@ -2666,7 +2701,7 @@ export default function App() {
                 type="button"
                 aria-label="Đóng sao lưu và phục hồi"
                 onClick={() => setActiveToolModal(null)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center shrink-0"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center shrink-0 es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -2675,8 +2710,8 @@ export default function App() {
             <div className="overflow-y-auto p-6 space-y-6">
               {/* Khối 1: Xuất tệp sao lưu */}
               <div className="space-y-3">
-                <h3 className="text-base font-bold text-slate-900">1. Xuất tệp sao lưu (.json)</h3>
-                <p className="text-sm text-slate-600">
+                <h3 className="text-base font-bold text-es-ink">1. Xuất tệp sao lưu (.json)</h3>
+                <p className="text-sm text-es-ink-muted">
                   Bao gồm toàn bộ bộ đề đã nạp, lịch sử đúng/sai từng câu, câu đã lưu và tiến trình đang làm dở.
                 </p>
                 <button
@@ -2692,20 +2727,20 @@ export default function App() {
                     a.click();
                     URL.revokeObjectURL(url);
                   }}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold inline-flex items-center gap-2 es-pressable"
                 >
                   <Download className="w-4 h-4" />
                   <span>Tải xuống tệp Backup (.json)</span>
                 </button>
               </div>
 
-              <hr className="border-[#E2E8F0]" />
+              <hr className="border-es-border-hairline" />
 
               {/* Khối 2: Khôi phục từ bản sao lưu */}
               <div className="space-y-3.5">
                 <div>
-                  <h3 className="text-base font-bold text-slate-900">2. Khôi phục từ bản sao lưu</h3>
-                  <p className="text-sm text-slate-600 mt-0.5">
+                  <h3 className="text-base font-bold text-es-ink">2. Khôi phục từ bản sao lưu</h3>
+                  <p className="text-sm text-es-ink-muted mt-0.5">
                     Chọn tệp JSON đã tải trước đó hoặc dán trực tiếp nội dung JSON vào ô bên dưới.
                   </p>
                 </div>
@@ -2726,7 +2761,7 @@ export default function App() {
                       setBackupMessage(`Khôi phục thất bại: ${message}`);
                     }
                   }}
-                  className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
+                  className="block w-full text-sm text-es-ink-muted file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-es-border-hairline file:text-sm file:font-semibold file:bg-es-surface-inset file:text-es-ink hover:file:bg-es-border-hairline/40"
                 />
 
                 <textarea
@@ -2734,7 +2769,7 @@ export default function App() {
                   placeholder="Hoặc dán nội dung JSON sao lưu vào đây..."
                   value={backupJsonInput}
                   onChange={(e) => setBackupJsonInput(e.target.value)}
-                  className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                  className="w-full bg-es-surface-inset border border-es-border-hairline rounded-xl p-3.5 text-xs font-mono text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
                 />
 
                 <button
@@ -2751,7 +2786,7 @@ export default function App() {
                       setBackupMessage(`Khôi phục thất bại: ${message}`);
                     }
                   }}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#047857] hover:bg-[#065F46] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-es-pastel-mint-fg hover:opacity-90 text-es-surface text-sm font-semibold inline-flex items-center gap-2 es-pressable"
                 >
                   <Upload className="w-4 h-4" />
                   <span>Khôi phục từ JSON</span>
@@ -2760,7 +2795,7 @@ export default function App() {
                 {backupMessage && (
                   <p
                     className={`text-sm font-medium ${
-                      backupMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
+                      backupMessage.includes('thành công') ? 'text-es-pastel-mint-fg' : 'text-es-pastel-rose-fg'
                     }`}
                   >
                     {backupMessage}
@@ -2768,14 +2803,14 @@ export default function App() {
                 )}
               </div>
 
-              <hr className="border-[#E2E8F0]" />
+              <hr className="border-es-border-hairline" />
 
               {/* Khối 3: Nạp thêm chuyên đề mới (TopicPack) */}
               <div className="space-y-3.5">
                 <div className="space-y-1">
-                  <h3 className="text-base font-bold text-slate-900">3. Nạp thêm chuyên đề mới (TopicPack)</h3>
-                  <p className="text-sm text-slate-600">
-                    Thêm một chuyên đề mới (<code className="font-mono bg-slate-100 px-1 py-0.5 rounded">{'{ topicId, topicTitle, questions: [...] }'}</code>) vào IndexedDB mà không ghi đè dữ liệu cũ.
+                  <h3 className="text-base font-bold text-es-ink">3. Nạp thêm chuyên đề mới (TopicPack)</h3>
+                  <p className="text-sm text-es-ink-muted">
+                    Thêm một chuyên đề mới (<code className="font-mono bg-es-surface-inset text-es-ink px-1.5 py-0.5 rounded-md">{'{ topicId, topicTitle, questions: [...] }'}</code>) vào IndexedDB mà không ghi đè dữ liệu cũ.
                   </p>
                 </div>
 
@@ -2795,7 +2830,7 @@ export default function App() {
                       setBackupTopicMessage(`Nạp thất bại: ${message}`);
                     }
                   }}
-                  className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
+                  className="block w-full text-sm text-es-ink-muted file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-es-border-hairline file:text-sm file:font-semibold file:bg-es-surface-inset file:text-es-ink hover:file:bg-es-border-hairline/40"
                 />
 
                 <textarea
@@ -2803,7 +2838,7 @@ export default function App() {
                   placeholder="Hoặc dán nội dung JSON của TopicPack vào đây..."
                   value={backupTopicJsonInput}
                   onChange={(e) => setBackupTopicJsonInput(e.target.value)}
-                  className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                  className="w-full bg-es-surface-inset border border-es-border-hairline rounded-xl p-3.5 text-xs font-mono text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
                 />
 
                 <button
@@ -2820,7 +2855,7 @@ export default function App() {
                       setBackupTopicMessage(`Nạp thất bại: ${message}`);
                     }
                   }}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all duration-150 active:scale-[0.98] inline-flex items-center gap-2"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold inline-flex items-center gap-2 es-pressable"
                 >
                   <Upload className="w-4 h-4" />
                   <span>Nạp chuyên đề</span>
@@ -2829,7 +2864,7 @@ export default function App() {
                 {backupTopicMessage && (
                   <p
                     className={`text-sm font-medium ${
-                      backupTopicMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
+                      backupTopicMessage.includes('thành công') ? 'text-es-pastel-mint-fg' : 'text-es-pastel-rose-fg'
                     }`}
                   >
                     {backupTopicMessage}
@@ -2843,28 +2878,35 @@ export default function App() {
 
       {/* Modal Nạp chuyên đề mới */}
       {showTopicModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-xl w-full p-6 space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-4 border-b border-[#E2E8F0]">
-              <h2 className="text-lg font-bold text-slate-900">Nạp chuyên đề mới (TopicPack)</h2>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-import-topic-title"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 shadow-es-float animate-modal-in">
+            <div className="flex items-center justify-between pb-4 border-b border-es-border-hairline">
+              <h2 id="modal-import-topic-title" className="text-lg font-bold text-es-ink">
+                Nạp chuyên đề mới (TopicPack)
+              </h2>
               <button
                 type="button"
                 aria-label="Đóng hộp thoại nạp chuyên đề"
                 onClick={() => setShowTopicModal(false)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="space-y-4">
-              <p className="text-sm text-slate-600">
-                Chọn tệp <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">.json</code> hoặc dán trực tiếp chuỗi JSON của một chuyên đề <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">{'{ topicId, topicTitle, questions: [...] }'}</code>. Chuyên đề mới sẽ được lưu nối tiếp mà không ghi đè các bộ đề cũ.
+              <p className="text-sm text-es-ink-muted leading-relaxed">
+                Chọn tệp <code className="font-mono bg-es-surface-inset text-es-ink px-1.5 py-0.5 rounded-md">.json</code> hoặc dán trực tiếp chuỗi JSON của một chuyên đề <code className="font-mono bg-es-surface-inset text-es-ink px-1.5 py-0.5 rounded-md">{'{ topicId, topicTitle, questions: [...] }'}</code>. Chuyên đề mới sẽ được lưu nối tiếp mà không ghi đè các bộ đề cũ.
               </p>
 
               {/* Folder selector/input */}
               <div className="space-y-1.5">
-                <label htmlFor="import-folder-input" className="block text-sm font-semibold text-slate-800">
+                <label htmlFor="import-folder-input" className="block text-sm font-semibold text-es-ink">
                   Thư mục (Tùy chọn)
                 </label>
                 <div className="flex flex-col sm:flex-row gap-2">
@@ -2875,7 +2917,7 @@ export default function App() {
                     placeholder="Chọn hoặc gõ tên thư mục mới..."
                     value={topicFolderInput}
                     onChange={(e) => setTopicFolderInput(e.target.value)}
-                    className="flex-1 min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                    className="flex-1 min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-3.5 py-2 text-sm text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
                   />
                   <datalist id="import-folder-datalist">
                     {existingFolderNames.map((name) => (
@@ -2887,7 +2929,7 @@ export default function App() {
                       aria-label="Chọn nhanh thư mục có sẵn"
                       value={existingFolderNames.includes(topicFolderInput) ? topicFolderInput : ''}
                       onChange={(e) => setTopicFolderInput(e.target.value)}
-                      className="min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-700 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20 sm:max-w-[200px]"
+                      className="min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-3 py-2 text-sm text-es-ink focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15 sm:max-w-[200px]"
                     >
                       <option value="">-- Chọn sẵn --</option>
                       {existingFolderNames.map((name) => (
@@ -2898,8 +2940,8 @@ export default function App() {
                     </select>
                   )}
                 </div>
-                <p className="text-xs text-slate-500">
-                  Nếu để trống, ứng dụng sẽ tự đọc <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">folderTitle</code> có sẵn trong file JSON hoặc đưa vào nhóm &quot;Chưa phân loại&quot;.
+                <p className="text-xs text-es-ink-subtle">
+                  Nếu để trống, ứng dụng sẽ tự đọc <code className="font-mono bg-es-surface-inset text-es-ink px-1 py-0.5 rounded">folderTitle</code> có sẵn trong file JSON hoặc đưa vào nhóm &quot;Chưa phân loại&quot;.
                 </p>
               </div>
 
@@ -2922,7 +2964,7 @@ export default function App() {
                     setTopicImportMessage(`Nạp thất bại: ${message}`);
                   }
                 }}
-                className="block w-full text-sm text-slate-600 file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-[#E2E8F0] file:text-sm file:font-semibold file:bg-slate-50 file:text-slate-800 hover:file:bg-slate-100"
+                className="block w-full text-sm text-es-ink-muted file:mr-4 file:min-h-[44px] file:py-2 file:px-4 file:rounded-xl file:border file:border-es-border-hairline file:text-sm file:font-semibold file:bg-es-surface-inset file:text-es-ink hover:file:bg-es-border-hairline/40"
               />
 
               <textarea
@@ -2930,14 +2972,14 @@ export default function App() {
                 placeholder="Hoặc dán nội dung JSON chuyên đề vào đây..."
                 value={topicJsonInput}
                 onChange={(e) => setTopicJsonInput(e.target.value)}
-                className="w-full bg-[#F8FAFC] border border-slate-300 rounded-xl p-3.5 text-xs font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                className="w-full bg-es-surface-inset border border-es-border-hairline rounded-xl p-3.5 text-xs font-mono text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
               />
 
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowTopicModal(false)}
-                  className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl border border-es-border-hairline bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 text-sm font-semibold es-pressable"
                 >
                   Đóng
                 </button>
@@ -2959,7 +3001,7 @@ export default function App() {
                       setTopicImportMessage(`Nạp thất bại: ${message}`);
                     }
                   }}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold es-pressable"
                 >
                   Nạp chuyên đề
                 </button>
@@ -2968,7 +3010,7 @@ export default function App() {
               {topicImportMessage && (
                 <p
                   className={`text-sm font-medium ${
-                    topicImportMessage.includes('thành công') ? 'text-[#047857]' : 'text-[#B91C1C]'
+                    topicImportMessage.includes('thành công') ? 'text-es-pastel-mint-fg' : 'text-es-pastel-rose-fg'
                   }`}
                 >
                   {topicImportMessage}
@@ -2981,10 +3023,17 @@ export default function App() {
 
       {/* Modal Đổi tên thư mục */}
       {renamingFolder && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
-              <h2 className="text-lg font-bold text-slate-900">Đổi tên thư mục</h2>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-rename-folder-title"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-md w-full p-6 space-y-5 shadow-es-float animate-modal-in">
+            <div className="flex items-center justify-between pb-3 border-b border-es-border-hairline">
+              <h2 id="modal-rename-folder-title" className="text-lg font-bold text-es-ink">
+                Đổi tên thư mục
+              </h2>
               <button
                 type="button"
                 aria-label="Đóng hộp thoại đổi tên"
@@ -2992,14 +3041,14 @@ export default function App() {
                   setRenamingFolder(null);
                   setRenameFolderError('');
                 }}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="space-y-3">
-              <label htmlFor="rename-folder-input" className="block text-sm font-semibold text-slate-800">
+              <label htmlFor="rename-folder-input" className="block text-sm font-semibold text-es-ink">
                 Tên thư mục mới
               </label>
               <input
@@ -3017,10 +3066,10 @@ export default function App() {
                     void handleRenameFolderSubmit();
                   }
                 }}
-                className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm text-slate-900 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
               />
               {renameFolderError && (
-                <p className="text-xs font-medium text-[#B91C1C]">{renameFolderError}</p>
+                <p className="text-xs font-medium text-es-pastel-rose-fg">{renameFolderError}</p>
               )}
             </div>
 
@@ -3031,14 +3080,14 @@ export default function App() {
                   setRenamingFolder(null);
                   setRenameFolderError('');
                 }}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-es-border-hairline bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 text-sm font-semibold es-pressable"
               >
                 Hủy
               </button>
               <button
                 type="button"
                 onClick={() => void handleRenameFolderSubmit()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold es-pressable"
               >
                 Lưu tên mới
               </button>
@@ -3049,26 +3098,33 @@ export default function App() {
 
       {/* Modal Xác nhận xóa thư mục */}
       {deletingFolder && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
-              <h2 className="text-lg font-bold text-slate-900">Xác nhận xóa thư mục</h2>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-delete-folder-title"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-md w-full p-6 space-y-5 shadow-es-float animate-modal-in">
+            <div className="flex items-center justify-between pb-3 border-b border-es-border-hairline">
+              <h2 id="modal-delete-folder-title" className="text-lg font-bold text-es-ink">
+                Xác nhận xóa thư mục
+              </h2>
               <button
                 type="button"
                 aria-label="Đóng hộp thoại xác nhận xóa"
                 onClick={() => setDeletingFolder(null)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="space-y-3">
-              <p className="text-sm text-slate-800">
+              <p className="text-sm text-es-ink">
                 Bạn có chắc muốn xóa thư mục{' '}
-                <span className="font-bold text-slate-900">&quot;{deletingFolder}&quot;</span>?
+                <span className="font-bold text-es-ink">&quot;{deletingFolder}&quot;</span>?
               </p>
-              <div className="p-3.5 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-sm text-slate-700 leading-relaxed">
+              <div className="p-3.5 rounded-xl bg-es-surface-inset border border-es-border-hairline text-sm text-es-ink-muted leading-relaxed">
                 Chỉ xóa vỏ thư mục, các bài tập và lịch sử điểm bên trong sẽ được chuyển về mục Chưa phân loại
               </div>
             </div>
@@ -3077,14 +3133,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setDeletingFolder(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-es-border-hairline bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 text-sm font-semibold es-pressable"
               >
                 Hủy
               </button>
               <button
                 type="button"
                 onClick={() => void handleConfirmDeleteFolder()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-sm font-semibold transition-all"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-es-pastel-rose-fg hover:opacity-90 text-es-surface text-sm font-semibold es-pressable"
               >
                 Xóa thư mục
               </button>
@@ -3095,27 +3151,34 @@ export default function App() {
 
       {/* Modal Chuyển thư mục cho TopicPack */}
       {movingTopic && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
-              <h2 className="text-lg font-bold text-slate-900">Chuyển thư mục</h2>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-move-topic-title"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-md w-full p-6 space-y-5 shadow-es-float animate-modal-in">
+            <div className="flex items-center justify-between pb-3 border-b border-es-border-hairline">
+              <h2 id="modal-move-topic-title" className="text-lg font-bold text-es-ink">
+                Chuyển thư mục
+              </h2>
               <button
                 type="button"
                 aria-label="Đóng hộp thoại chuyển thư mục"
                 onClick={() => setMovingTopic(null)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="space-y-4">
-              <div className="text-sm text-slate-600">
-                Bộ đề: <span className="font-semibold text-slate-900">{movingTopic.topicTitle}</span>
+              <div className="text-sm text-es-ink-muted">
+                Bộ đề: <span className="font-semibold text-es-ink">{movingTopic.topicTitle}</span>
               </div>
 
               <div className="space-y-1.5">
-                <label htmlFor="move-folder-input" className="block text-sm font-semibold text-slate-800">
+                <label htmlFor="move-folder-input" className="block text-sm font-semibold text-es-ink">
                   Tên thư mục đích
                 </label>
                 <input
@@ -3132,29 +3195,29 @@ export default function App() {
                       void handleMoveTopicSubmit();
                     }
                   }}
-                  className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                  className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
                 />
                 <datalist id="move-folder-datalist">
                   {existingFolderNames.map((name) => (
                     <option key={name} value={name} />
                   ))}
                 </datalist>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-es-ink-subtle">
                   Để trống để chuyển bộ đề về nhóm &quot;Chưa phân loại&quot;.
                 </p>
               </div>
 
               {/* Quick select list of existing folders */}
               <div className="space-y-2">
-                <p className="text-xs font-semibold text-slate-600">Chọn nhanh:</p>
+                <p className="text-xs font-semibold text-es-ink-muted">Chọn nhanh:</p>
                 <div className="flex flex-wrap gap-2 max-h-36 overflow-y-auto">
                   <button
                     type="button"
                     onClick={() => setMoveFolderInput('')}
-                    className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                    className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-medium es-pressable ${
                       moveFolderInput.trim() === ''
-                        ? 'bg-[#EFF6FF] border-[#1E40AF] text-[#1E40AF] font-semibold'
-                        : 'bg-[#F8FAFC] border-[#E2E8F0] text-slate-700 hover:bg-slate-100'
+                        ? 'bg-es-cta border-es-cta text-es-cta-fg font-semibold'
+                        : 'bg-es-surface-inset border-es-border-hairline text-es-ink-muted hover:text-es-ink hover:bg-es-border-hairline/40'
                     }`}
                   >
                     Chưa phân loại
@@ -3164,10 +3227,10 @@ export default function App() {
                       type="button"
                       key={name}
                       onClick={() => setMoveFolderInput(name)}
-                      className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                      className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-medium es-pressable ${
                         moveFolderInput.trim() === name
-                          ? 'bg-[#EFF6FF] border-[#1E40AF] text-[#1E40AF] font-semibold'
-                          : 'bg-[#F8FAFC] border-[#E2E8F0] text-slate-700 hover:bg-slate-100'
+                          ? 'bg-es-cta border-es-cta text-es-cta-fg font-semibold'
+                          : 'bg-es-surface-inset border-es-border-hairline text-es-ink-muted hover:text-es-ink hover:bg-es-border-hairline/40'
                       }`}
                     >
                       {name}
@@ -3181,14 +3244,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setMovingTopic(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-es-border-hairline bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 text-sm font-semibold es-pressable"
               >
                 Hủy
               </button>
               <button
                 type="button"
                 onClick={() => void handleMoveTopicSubmit()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold es-pressable"
               >
                 Lưu thay đổi
               </button>
@@ -3199,10 +3262,17 @@ export default function App() {
 
       {/* Modal Tạo thư mục mới */}
       {showCreateFolderModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
-              <h2 className="text-lg font-bold text-slate-900">Tạo thư mục mới</h2>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-create-folder-title"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-md w-full p-6 space-y-5 shadow-es-float animate-modal-in">
+            <div className="flex items-center justify-between pb-3 border-b border-es-border-hairline">
+              <h2 id="modal-create-folder-title" className="text-lg font-bold text-es-ink">
+                Tạo thư mục mới
+              </h2>
               <button
                 type="button"
                 aria-label="Đóng hộp thoại tạo thư mục"
@@ -3210,14 +3280,14 @@ export default function App() {
                   setShowCreateFolderModal(false);
                   setCreateFolderError('');
                 }}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="space-y-3">
-              <label htmlFor="create-folder-input" className="block text-sm font-semibold text-slate-800">
+              <label htmlFor="create-folder-input" className="block text-sm font-semibold text-es-ink">
                 Tên thư mục
               </label>
               <input
@@ -3236,10 +3306,10 @@ export default function App() {
                     handleCreateFolderSubmit();
                   }
                 }}
-                className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
               />
               {createFolderError && (
-                <p className="text-xs font-medium text-[#B91C1C]">{createFolderError}</p>
+                <p className="text-xs font-medium text-es-pastel-rose-fg">{createFolderError}</p>
               )}
             </div>
 
@@ -3250,14 +3320,14 @@ export default function App() {
                   setShowCreateFolderModal(false);
                   setCreateFolderError('');
                 }}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-es-border-hairline bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 text-sm font-semibold es-pressable"
               >
                 Hủy
               </button>
               <button
                 type="button"
                 onClick={handleCreateFolderSubmit}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold es-pressable"
               >
                 Tạo thư mục
               </button>
@@ -3268,10 +3338,17 @@ export default function App() {
 
       {/* Modal Đổi tên bài tập con */}
       {renamingTopic && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
-              <h2 className="text-lg font-bold text-slate-900">Đổi tên bài tập</h2>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-rename-topic-title"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-md w-full p-6 space-y-5 shadow-es-float animate-modal-in">
+            <div className="flex items-center justify-between pb-3 border-b border-es-border-hairline">
+              <h2 id="modal-rename-topic-title" className="text-lg font-bold text-es-ink">
+                Đổi tên bài tập
+              </h2>
               <button
                 type="button"
                 aria-label="Đóng hộp thoại đổi tên bài tập"
@@ -3279,14 +3356,14 @@ export default function App() {
                   setRenamingTopic(null);
                   setRenameTopicError('');
                 }}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="space-y-3">
-              <label htmlFor="rename-topic-input" className="block text-sm font-semibold text-slate-800">
+              <label htmlFor="rename-topic-input" className="block text-sm font-semibold text-es-ink">
                 Tên bài tập mới
               </label>
               <input
@@ -3304,12 +3381,12 @@ export default function App() {
                     void handleRenameTopicSubmit();
                   }
                 }}
-                className="w-full min-h-[44px] bg-[#F8FAFC] border border-slate-300 rounded-xl px-4 py-2.5 text-sm text-slate-900 focus:bg-white focus:outline-none focus:border-[#1E40AF] focus:ring-2 focus:ring-[#1E40AF]/20"
+                className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
               />
               {renameTopicError && (
-                <p className="text-xs font-medium text-[#B91C1C]">{renameTopicError}</p>
+                <p className="text-xs font-medium text-es-pastel-rose-fg">{renameTopicError}</p>
               )}
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-es-ink-subtle">
                 Toàn bộ câu hỏi và lịch sử điểm của bài tập này sẽ được giữ nguyên.
               </p>
             </div>
@@ -3321,14 +3398,14 @@ export default function App() {
                   setRenamingTopic(null);
                   setRenameTopicError('');
                 }}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-es-border-hairline bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 text-sm font-semibold es-pressable"
               >
                 Hủy
               </button>
               <button
                 type="button"
                 onClick={() => void handleRenameTopicSubmit()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-sm font-semibold transition-all"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-es-cta hover:opacity-90 text-es-cta-fg text-sm font-semibold es-pressable"
               >
                 Lưu tên mới
               </button>
@@ -3339,26 +3416,33 @@ export default function App() {
 
       {/* Modal Xác nhận xóa bài tập con */}
       {deletingTopic && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0]">
-              <h2 className="text-lg font-bold text-slate-900">Xác nhận xóa bài tập</h2>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-delete-topic-title"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+        >
+          <div className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-md w-full p-6 space-y-5 shadow-es-float animate-modal-in">
+            <div className="flex items-center justify-between pb-3 border-b border-es-border-hairline">
+              <h2 id="modal-delete-topic-title" className="text-lg font-bold text-es-ink">
+                Xác nhận xóa bài tập
+              </h2>
               <button
                 type="button"
                 aria-label="Đóng hộp thoại xác nhận xóa bài tập"
                 onClick={() => setDeletingTopic(null)}
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 min-h-[44px] min-w-[44px] inline-flex items-center justify-center"
+                className="p-2 rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset min-h-[44px] min-w-[44px] inline-flex items-center justify-center es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="space-y-3">
-              <p className="text-sm text-slate-800">
+              <p className="text-sm text-es-ink">
                 Bạn có chắc muốn xóa vĩnh viễn bài tập{' '}
-                <span className="font-bold text-slate-900">&quot;{deletingTopic.topicTitle}&quot;</span>?
+                <span className="font-bold text-es-ink">&quot;{deletingTopic.topicTitle}&quot;</span>?
               </p>
-              <div className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#991B1B] leading-relaxed">
+              <div className="p-3.5 rounded-xl bg-es-pastel-rose border border-es-pastel-rose-fg/20 text-sm text-es-pastel-rose-fg leading-relaxed">
                 Hành động này sẽ xóa vĩnh viễn bộ đề gồm {deletingTopic.questions.length} câu hỏi cùng toàn bộ lịch sử điểm làm bài liên quan và không thể hoàn tác.
               </div>
             </div>
@@ -3367,14 +3451,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setDeletingTopic(null)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-es-border-hairline bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 text-sm font-semibold es-pressable"
               >
                 Hủy
               </button>
               <button
                 type="button"
                 onClick={() => void handleConfirmDeleteTopic()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-sm font-semibold transition-all"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-es-pastel-rose-fg hover:opacity-90 text-es-surface text-sm font-semibold es-pressable"
               >
                 Xóa vĩnh viễn
               </button>
@@ -3418,42 +3502,46 @@ export default function App() {
           aria-modal="true"
           aria-labelledby="reset-wrong-modal-title"
           onClick={() => !isResettingWrong && setShowResetWrongConfirmModal(false)}
-          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
+          className="fixed inset-0 z-[1000] bg-[#1C1B18]/35 backdrop-blur-sm flex items-center justify-center p-4 animate-backdrop-in"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl animate-modal-in"
+            className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-md w-full p-6 space-y-5 shadow-es-float animate-modal-in"
           >
-            <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
-              <h2 id="reset-wrong-modal-title" className="text-lg font-bold text-slate-900">
-                Làm lại câu sai
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-es-border-hairline">
+              <h2 id="reset-wrong-modal-title" className="text-lg font-bold text-es-ink">
+                Làm lại các câu sai?
               </h2>
               <button
                 type="button"
                 aria-label="Đóng hộp thoại xác nhận làm lại câu sai"
                 disabled={isResettingWrong}
                 onClick={() => setShowResetWrongConfirmModal(false)}
-                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition-colors disabled:opacity-50"
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-es-ink-muted hover:text-es-ink hover:bg-es-surface-inset disabled:opacity-50 es-pressable"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="space-y-2.5">
-              <p className="text-sm text-slate-800 leading-relaxed">
-                Đặt lại <span className="font-bold text-[#B91C1C]">{practiceSummaryStats.wrongCount} câu làm sai</span> trong bài này để làm lại? Các câu bạn đã làm đúng sẽ được giữ nguyên.
+              <p className="text-sm text-es-ink leading-relaxed">
+                Đặt lại{' '}
+                <span className="font-bold text-es-pastel-rose-fg font-mono tabular-nums">
+                  {practiceSummaryStats.wrongCount} câu làm sai
+                </span>{' '}
+                trong bài này để làm lại? Các câu bạn đã làm đúng sẽ được giữ nguyên.
               </p>
-              <p className="text-xs text-slate-500">
-                Bộ đề: <span className="font-semibold text-slate-700">{selectedTopic.topicTitle}</span>
+              <p className="text-xs text-es-ink-subtle">
+                Bộ đề: <span className="font-semibold text-es-ink-muted">{selectedTopic.topicTitle}</span>
               </p>
             </div>
 
-            <div className="flex items-center justify-end gap-3 pt-1">
+            <div className="flex items-center justify-end gap-2.5 pt-1">
               <button
                 type="button"
                 disabled={isResettingWrong}
                 onClick={() => setShowResetWrongConfirmModal(false)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 text-sm font-semibold transition-all active:scale-95 disabled:opacity-50"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-es-border-hairline bg-es-surface-inset text-es-ink hover:bg-es-border-hairline/40 text-sm font-semibold disabled:opacity-50 es-pressable"
               >
                 Hủy
               </button>
@@ -3461,9 +3549,9 @@ export default function App() {
                 type="button"
                 disabled={isResettingWrong}
                 onClick={() => void handleConfirmResetWrongAttempts()}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-sm font-semibold transition-all active:scale-95 disabled:opacity-50 inline-flex items-center gap-2"
+                className="min-h-[44px] px-5 py-2 rounded-xl bg-es-pastel-rose-fg hover:opacity-90 text-es-surface text-sm font-semibold disabled:opacity-50 inline-flex items-center gap-2 es-pressable"
               >
-                <RotateCcw className="w-4 h-4" />
+                <RotateCcw className="w-4 h-4 shrink-0" />
                 <span>{isResettingWrong ? 'Đang đặt lại...' : 'Làm lại câu sai'}</span>
               </button>
             </div>
@@ -3471,9 +3559,198 @@ export default function App() {
         </div>
       )}
 
-      <footer className="border-t border-[#E2E8F0] bg-white py-5 text-center text-xs text-slate-500 mt-12">
-        <p>GrammarMaster MLH · Luyện Ngữ Pháp Tiếng Anh (Mai Lan Hương – Nguyễn Thanh Loan)</p>
-      </footer>
+      {/* Floating Folder Action Menu with Blurred Backdrop (z-[900]) */}
+      {folderMenuOpen && activeFolderMetric && (
+        <div
+          className="fixed inset-0 z-[900] bg-[#1C1B18]/35 backdrop-blur-sm flex items-end sm:items-center justify-center p-4 pb-[max(1rem,env(safe-area-inset-bottom))] animate-backdrop-in"
+          onClick={() => setFolderMenuOpen(false)}
+        >
+          <div
+            role="menu"
+            aria-label={`Tùy chọn thư mục ${activeFolderMetric.folderTitle}`}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm sm:w-80 rounded-2xl bg-es-surface border border-es-border-hairline shadow-es-float p-2 space-y-1 animate-modal-in"
+          >
+            <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-es-ink-subtle truncate">
+                {activeFolderMetric.folderTitle}
+              </span>
+              <button
+                type="button"
+                aria-label="Đóng menu thư mục"
+                onClick={() => setFolderMenuOpen(false)}
+                className="min-w-[44px] min-h-[44px] -mr-1.5 -my-1 inline-flex items-center justify-center rounded-xl text-es-ink-subtle hover:text-es-ink hover:bg-es-surface-inset shrink-0 es-pressable"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setFolderMenuOpen(false);
+                setTopicJsonInput('');
+                setTopicFolderInput(
+                  activeFolderMetric.isUncategorized ? '' : activeFolderMetric.folderTitle
+                );
+                setTopicImportMessage('');
+                setShowTopicModal(true);
+              }}
+              className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-es-ink hover:bg-es-surface-inset flex items-center gap-3 es-pressable"
+            >
+              <span className="w-9 h-9 rounded-xl bg-es-cta text-es-cta-fg inline-flex items-center justify-center shrink-0">
+                <Upload className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="font-semibold text-sm text-es-ink leading-tight">+ Nạp chuyên đề JSON</p>
+                <p className="text-xs text-es-ink-subtle mt-0.5 truncate">Thêm bộ đề vào thư mục này</p>
+              </div>
+            </button>
+
+            {!activeFolderMetric.isUncategorized && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setFolderMenuOpen(false);
+                    setRenamingFolder(activeFolderMetric.folderTitle);
+                    setRenameFolderInput(activeFolderMetric.folderTitle);
+                    setRenameFolderError('');
+                  }}
+                  className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-es-ink hover:bg-es-surface-inset flex items-center gap-3 es-pressable"
+                >
+                  <span className="w-9 h-9 rounded-xl bg-es-surface-inset text-es-ink-muted inline-flex items-center justify-center shrink-0">
+                    <Pencil className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="font-semibold text-sm text-es-ink leading-tight">Đổi tên thư mục</p>
+                    <p className="text-xs text-es-ink-subtle mt-0.5 truncate">Cập nhật tên hiển thị</p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setFolderMenuOpen(false);
+                    setDeletingFolder(activeFolderMetric.folderTitle);
+                  }}
+                  className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-[var(--es-pastel-rose-fg)] hover:bg-es-pastel-rose/70 flex items-center gap-3 es-pressable"
+                >
+                  <span className="w-9 h-9 rounded-xl bg-es-pastel-rose text-[var(--es-pastel-rose-fg)] inline-flex items-center justify-center shrink-0">
+                    <Trash2 className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="font-semibold text-sm text-[var(--es-pastel-rose-fg)] leading-tight">
+                      Xóa thư mục
+                    </p>
+                    <p className="text-xs text-es-ink-subtle mt-0.5 truncate">Chuyển các bài con ra ngoài</p>
+                  </div>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Topic Action Menu with Blurred Backdrop (z-[900]) */}
+      {topicMenuTarget && (
+        <div
+          className="fixed inset-0 z-[900] bg-[#1C1B18]/35 backdrop-blur-sm flex items-end sm:items-center justify-center p-4 pb-[max(1rem,env(safe-area-inset-bottom))] animate-backdrop-in"
+          onClick={() => setTopicMenuTarget(null)}
+        >
+          <div
+            role="menu"
+            aria-label={`Tùy chọn bài ${topicMenuTarget.topicTitle}`}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm sm:w-80 rounded-2xl bg-es-surface border border-es-border-hairline shadow-es-float p-2 space-y-1 animate-modal-in"
+          >
+            <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-es-ink-subtle truncate">
+                {topicMenuTarget.topicTitle}
+              </span>
+              <button
+                type="button"
+                aria-label="Đóng menu bài tập"
+                onClick={() => setTopicMenuTarget(null)}
+                className="min-w-[44px] min-h-[44px] -mr-1.5 -my-1 inline-flex items-center justify-center rounded-xl text-es-ink-subtle hover:text-es-ink hover:bg-es-surface-inset shrink-0 es-pressable"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = topicMenuTarget;
+                setTopicMenuTarget(null);
+                setMovingTopic(target);
+                setMoveFolderInput(target.folderTitle ?? '');
+              }}
+              className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-es-ink hover:bg-es-surface-inset flex items-center gap-3 es-pressable"
+            >
+              <span className="w-9 h-9 rounded-xl bg-es-surface-inset text-es-ink-muted inline-flex items-center justify-center shrink-0">
+                <FolderInput className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="font-semibold text-sm text-es-ink leading-tight">Chuyển thư mục</p>
+                <p className="text-xs text-es-ink-subtle mt-0.5 truncate">Di chuyển sang thư mục khác</p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = topicMenuTarget;
+                setTopicMenuTarget(null);
+                setRenamingTopic(target);
+                setRenameTopicInput(target.topicTitle);
+                setRenameTopicError('');
+              }}
+              className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-es-ink hover:bg-es-surface-inset flex items-center gap-3 es-pressable"
+            >
+              <span className="w-9 h-9 rounded-xl bg-es-surface-inset text-es-ink-muted inline-flex items-center justify-center shrink-0">
+                <Pencil className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="font-semibold text-sm text-es-ink leading-tight">Đổi tên bài tập</p>
+                <p className="text-xs text-es-ink-subtle mt-0.5 truncate">Chỉnh sửa tiêu đề bộ đề</p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = topicMenuTarget;
+                setTopicMenuTarget(null);
+                setDeletingTopic(target);
+              }}
+              className="w-full min-h-[46px] text-left px-3 py-2.5 rounded-xl text-sm font-medium text-[var(--es-pastel-rose-fg)] hover:bg-es-pastel-rose/70 flex items-center gap-3 es-pressable"
+            >
+              <span className="w-9 h-9 rounded-xl bg-es-pastel-rose text-[var(--es-pastel-rose-fg)] inline-flex items-center justify-center shrink-0">
+                <Trash2 className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="font-semibold text-sm text-[var(--es-pastel-rose-fg)] leading-tight">
+                  Xóa bài tập
+                </p>
+                <p className="text-xs text-es-ink-subtle mt-0.5 truncate">Xóa vĩnh viễn khỏi bộ nhớ máy</p>
+              </div>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activeTab !== 'practice' && (
+        <footer className="border-t border-es-border-hairline bg-es-surface text-es-ink-subtle py-5 text-center text-xs mt-10">
+          <p>GrammarMaster MLH · Luyện Ngữ Pháp Tiếng Anh (Mai Lan Hương – Nguyễn Thanh Loan)</p>
+        </footer>
+      )}
     </div>
   );
 }
