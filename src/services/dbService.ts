@@ -1,4 +1,6 @@
 import type {
+  AiDiagnosisCacheEntry,
+  AiMode,
   AppBackupPayload,
   AttemptStatus,
   FolderMetric,
@@ -20,6 +22,9 @@ const SEED_FLAG_KEY = 'grammarmaster_sample_seeded_v1';
 const SESSION_PROGRESS_KEY = 'grammar_master_session_progress';
 const BOOKMARKS_KEY = 'grammar_master_bookmarks';
 const TRANSLATIONS_KEY = 'grammar_master_translations';
+const AI_CACHE_KEY = 'grammar_master_ai_cache';
+const AI_CACHE_MAX_ENTRIES = 150;
+const AI_MODE_KEY = 'grammar_master_ai_mode';
 
 const VALID_QUESTION_TYPES: ReadonlySet<QuestionType> = new Set([
   'mcq',
@@ -1100,3 +1105,172 @@ export async function importFullBackup(rawJson: unknown): Promise<void> {
 
   markSampleSeeded();
 }
+
+const VALID_AI_MODES: ReadonlySet<AiMode> = new Set(['fast', 'advanced', 'deep']);
+
+export function isValidAiMode(value: unknown): value is AiMode {
+  return typeof value === 'string' && VALID_AI_MODES.has(value as AiMode);
+}
+
+export function normalizeAiAnswerForCache(userAnswer: unknown): string {
+  if (Array.isArray(userAnswer)) {
+    return userAnswer
+      .map((item) => String(item ?? '').trim().toLowerCase().replace(/\s+/g, ' '))
+      .join('||');
+  }
+  if (typeof userAnswer === 'string') {
+    return userAnswer.trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+  if (userAnswer === null || userAnswer === undefined) {
+    return '';
+  }
+  return String(userAnswer).trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function buildAiDiagnosisCacheKey(
+  questionId: string,
+  userAnswer: unknown,
+  mode: AiMode = 'fast'
+): string {
+  const safeQuestionId = typeof questionId === 'string' ? questionId.trim() : '';
+  const safeMode: AiMode = isValidAiMode(mode) ? mode : 'fast';
+  const normalizedUserAnswer = normalizeAiAnswerForCache(userAnswer);
+  return `${safeQuestionId}::${normalizedUserAnswer}::${safeMode}`;
+}
+
+function sanitizeAiDiagnosisCacheEntry(raw: unknown): AiDiagnosisCacheEntry | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.text !== 'string' || raw.text.trim().length === 0) return null;
+  if (typeof raw.modelUsed !== 'string' || raw.modelUsed.trim().length === 0) return null;
+  const latencyMs =
+    typeof raw.latencyMs === 'number' && Number.isFinite(raw.latencyMs) && raw.latencyMs >= 0
+      ? Math.round(raw.latencyMs)
+      : 0;
+  const mode: AiMode = isValidAiMode(raw.mode) ? raw.mode : 'fast';
+  const cachedAt =
+    typeof raw.cachedAt === 'number' && Number.isFinite(raw.cachedAt) && raw.cachedAt > 0
+      ? raw.cachedAt
+      : Date.now();
+  const entry: AiDiagnosisCacheEntry = {
+    text: raw.text,
+    modelUsed: raw.modelUsed.trim(),
+    latencyMs,
+    mode,
+    cachedAt,
+  };
+  if (typeof raw.fallbackUsed === 'boolean') {
+    entry.fallbackUsed = raw.fallbackUsed;
+  }
+  return entry;
+}
+
+function readAllCachedAiDiagnoses(): Record<string, AiDiagnosisCacheEntry> {
+  try {
+    const raw = localStorage.getItem(AI_CACHE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return {};
+    const map: Record<string, AiDiagnosisCacheEntry> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      const trimmedKey = key.trim();
+      if (!trimmedKey) continue;
+      const sanitized = sanitizeAiDiagnosisCacheEntry(value);
+      if (sanitized) {
+        map[trimmedKey] = sanitized;
+      }
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+function pruneAiDiagnosisCache(
+  entriesMap: Record<string, AiDiagnosisCacheEntry>,
+  maxEntries: number
+): Record<string, AiDiagnosisCacheEntry> {
+  const entries = Object.entries(entriesMap);
+  if (entries.length <= maxEntries) {
+    return entriesMap;
+  }
+  entries.sort((a, b) => b[1].cachedAt - a[1].cachedAt);
+  const pruned: Record<string, AiDiagnosisCacheEntry> = {};
+  for (let i = 0; i < maxEntries; i += 1) {
+    const [k, v] = entries[i];
+    pruned[k] = v;
+  }
+  return pruned;
+}
+
+export function getCachedAiDiagnosis(key: string): AiDiagnosisCacheEntry | null {
+  if (typeof key !== 'string' || key.trim().length === 0) return null;
+  try {
+    const all = readAllCachedAiDiagnoses();
+    return all[key.trim()] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedAiDiagnosis(
+  key: string,
+  entry: Omit<AiDiagnosisCacheEntry, 'cachedAt'> & { cachedAt?: number }
+): void {
+  if (typeof key !== 'string' || key.trim().length === 0) return;
+  if (!entry || typeof entry.text !== 'string' || entry.text.trim().length === 0) return;
+
+  const trimmedKey = key.trim();
+  const normalizedEntry: AiDiagnosisCacheEntry = {
+    text: entry.text,
+    modelUsed:
+      typeof entry.modelUsed === 'string' && entry.modelUsed.trim().length > 0
+        ? entry.modelUsed.trim()
+        : 'unknown',
+    latencyMs:
+      typeof entry.latencyMs === 'number' && Number.isFinite(entry.latencyMs) && entry.latencyMs >= 0
+        ? Math.round(entry.latencyMs)
+        : 0,
+    mode: isValidAiMode(entry.mode) ? entry.mode : 'fast',
+    ...(typeof entry.fallbackUsed === 'boolean' ? { fallbackUsed: entry.fallbackUsed } : {}),
+    cachedAt:
+      typeof entry.cachedAt === 'number' && Number.isFinite(entry.cachedAt) && entry.cachedAt > 0
+        ? entry.cachedAt
+        : Date.now(),
+  };
+
+  try {
+    const current = readAllCachedAiDiagnoses();
+    current[trimmedKey] = normalizedEntry;
+    const pruned = pruneAiDiagnosisCache(current, AI_CACHE_MAX_ENTRIES);
+    try {
+      localStorage.setItem(AI_CACHE_KEY, JSON.stringify(pruned));
+    } catch {
+      const compact = pruneAiDiagnosisCache(pruned, Math.floor(AI_CACHE_MAX_ENTRIES / 2));
+      localStorage.setItem(AI_CACHE_KEY, JSON.stringify(compact));
+    }
+  } catch {
+    // Safe fallback for Safari private mode / storage quota restrictions
+  }
+}
+
+export function getStoredAiMode(): AiMode {
+  try {
+    const raw = localStorage.getItem(AI_MODE_KEY);
+    if (isValidAiMode(raw)) {
+      return raw;
+    }
+  } catch {
+    // Safe fallback for Safari private mode / storage restrictions
+  }
+  return 'fast';
+}
+
+export function saveStoredAiMode(mode: AiMode): void {
+  if (!isValidAiMode(mode)) return;
+  try {
+    localStorage.setItem(AI_MODE_KEY, mode);
+  } catch {
+    // Safe fallback for Safari private mode / storage restrictions
+  }
+}
+

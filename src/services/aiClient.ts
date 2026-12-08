@@ -1,5 +1,15 @@
-import { GoogleGenAI } from '@google/genai';
-import { getStoredApiKey, getStoredModelId } from './apiKeyStorage';
+import { GoogleGenAI, type GenerateContentConfig } from '@google/genai';
+import type { AiMode, AiModeConfig, AiTextResult } from '../types/grammar';
+import { getStoredApiKey, getStoredModelId, setStoredApiKey } from './apiKeyStorage';
+import {
+  buildAiDiagnosisCacheKey,
+  getCachedAiDiagnosis,
+  getStoredAiMode,
+  isValidAiMode,
+  saveCachedAiDiagnosis,
+} from './dbService';
+
+export type { AiMode, AiModeConfig, AiTextResult };
 
 export interface ChatHistoryMessage {
   role: 'user' | 'assistant';
@@ -11,10 +21,17 @@ export interface DiagnoseRequest {
   userAnswer: unknown;
   followUpMessage?: string;
   chatHistory?: ChatHistoryMessage[];
+  mode?: AiMode;
+  bypassCache?: boolean;
 }
 
 export interface DiagnoseResponse {
   answer: string;
+  text?: string;
+  modelUsed?: string;
+  latencyMs?: number;
+  fallbackUsed?: boolean;
+  fromCache?: boolean;
 }
 
 export interface WrongMistakeItem {
@@ -27,10 +44,16 @@ export interface WrongMistakeItem {
 export interface SummarizeMistakesRequest {
   topicTitle: string;
   wrongItems: WrongMistakeItem[];
+  mode?: AiMode;
 }
 
 export interface SummarizeMistakesResponse {
   summary: string;
+  text?: string;
+  modelUsed?: string;
+  latencyMs?: number;
+  fallbackUsed?: boolean;
+  fromCache?: boolean;
 }
 
 export interface TranslateQuestionRequest {
@@ -39,22 +62,179 @@ export interface TranslateQuestionRequest {
 
 export interface TranslateQuestionResponse {
   translation: string;
+  text?: string;
+  modelUsed?: string;
+  latencyMs?: number;
+  fallbackUsed?: boolean;
+  fromCache?: boolean;
 }
 
-const PRIMARY_MODELS = [
-  'gemini-3.1-flash-lite-preview',
-  'gemini-3.1-flash-lite',
-] as const;
+export const AI_MODEL_CHAINS: Record<AiMode, readonly string[]> = {
+  fast: [
+    'gemini-3.1-flash-lite-preview',
+    'gemini-3.5-flash-lite-preview',
+  ],
+  advanced: [
+    'gemini-3.8-flash-preview',
+    'gemini-3.6-flash-preview',
+    'gemini-3.1-flash-lite-preview',
+    'gemini-3.5-flash-lite-preview',
+  ],
+  deep: [
+    'gemini-4-hydrogen-preview',
+    'gemini-3.8-flash-preview',
+    'gemini-3.1-flash-lite-preview',
+    'gemini-3.5-flash-lite-preview',
+  ],
+};
 
-const FALLBACK_MODELS = [
-  'gemini-3.5-flash-lite-preview',
-  'gemini-3.5-flash-lite',
-] as const;
-
-const BROWSER_MODEL_CHAIN: readonly string[] = [
-  ...PRIMARY_MODELS,
-  ...FALLBACK_MODELS,
+export const AI_MODE_CONFIGS: readonly AiModeConfig[] = [
+  {
+    id: 'fast',
+    label: 'Nhanh',
+    quotaLabel: '1000 lượt/ngày',
+    models: AI_MODEL_CHAINS.fast,
+  },
+  {
+    id: 'advanced',
+    label: 'Nâng cao',
+    quotaLabel: '20 lượt/ngày/model',
+    models: AI_MODEL_CHAINS.advanced,
+  },
+  {
+    id: 'deep',
+    label: 'Chuyên sâu',
+    quotaLabel: '20 lượt/ngày',
+    models: AI_MODEL_CHAINS.deep,
+  },
 ];
+
+const TRANSLATE_TIMEOUT_MS = 5000;
+const TRANSLATE_MAX_OUTPUT_TOKENS = 160;
+const FAST_MODEL_TIMEOUT_MS = 6000;
+const ADVANCED_MODEL_TIMEOUT_MS = 8000;
+
+let backendUnavailable = false;
+
+export function saveTrimmedApiKey(rawKey: string): void {
+  setStoredApiKey(rawKey.trim());
+}
+
+export function getTrimmedApiKey(): string {
+  return getStoredApiKey().trim();
+}
+
+export function isBackendUnavailable(): boolean {
+  return backendUnavailable;
+}
+
+function isGithubPagesHost(): boolean {
+  if (typeof window === 'undefined' || !window.location?.hostname) {
+    return false;
+  }
+  return window.location.hostname.toLowerCase().endsWith('.github.io');
+}
+
+function shouldSkipBackendFetch(apiKey: string): boolean {
+  if (isGithubPagesHost()) {
+    backendUnavailable = true;
+    return true;
+  }
+  if (backendUnavailable && apiKey.length > 0) {
+    return true;
+  }
+  return false;
+}
+
+function resolveAiMode(mode?: AiMode): AiMode {
+  if (isValidAiMode(mode)) {
+    return mode;
+  }
+  return getStoredAiMode();
+}
+
+function getModelTimeoutMs(modelName: string, overrideTimeoutMs?: number): number {
+  if (typeof overrideTimeoutMs === 'number' && overrideTimeoutMs > 0) {
+    return overrideTimeoutMs;
+  }
+  const lower = modelName.toLowerCase();
+  if (lower.includes('flash-lite') || lower.includes('lite')) {
+    return FAST_MODEL_TIMEOUT_MS;
+  }
+  return ADVANCED_MODEL_TIMEOUT_MS;
+}
+
+function getErrorStatus(err: unknown): number {
+  if (typeof err === 'object' && err !== null) {
+    const record = err as Record<string, unknown>;
+    if (typeof record.status === 'number') return record.status;
+    if (typeof record.statusCode === 'number') return record.statusCode;
+  }
+  return 0;
+}
+
+function getErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'object' && err !== null) {
+    const record = err as Record<string, unknown>;
+    if (typeof record.message === 'string') return record.message;
+  }
+  return String(err ?? '');
+}
+
+function isInvalidApiKeyError(err: unknown): boolean {
+  const status = getErrorStatus(err);
+  if (status === 401 || status === 403) {
+    return true;
+  }
+  const msg = getErrorMessage(err).toLowerCase();
+  return (
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('invalid api key') ||
+    msg.includes('permission_denied') ||
+    msg.includes('permission denied')
+  );
+}
+
+function shouldJumpToNextModel(err: unknown): boolean {
+  if (isInvalidApiKeyError(err)) {
+    return false;
+  }
+  const status = getErrorStatus(err);
+  if (
+    status === 429 ||
+    status === 503 ||
+    status === 504 ||
+    status === 502 ||
+    status === 404 ||
+    status === 400
+  ) {
+    return true;
+  }
+  const msg = getErrorMessage(err).toLowerCase();
+  return (
+    msg.includes('ai_model_timeout') ||
+    msg.includes('ai_empty_response') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('abort') ||
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('502') ||
+    msg.includes('404') ||
+    msg.includes('400') ||
+    msg.includes('rate limit') ||
+    msg.includes('quota') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('overloaded') ||
+    msg.includes('unavailable') ||
+    msg.includes('not found') ||
+    msg.includes('network') ||
+    msg.includes('fetch')
+  );
+}
 
 function buildVietnameseHttpError(status: number, serverMessage?: string): Error {
   if (serverMessage && serverMessage.trim().length > 0) {
@@ -176,53 +356,134 @@ function cleanBrowserTranslationOutput(rawText: string): string {
     .trim();
 }
 
+interface BrowserGeminiOptions {
+  mode?: AiMode;
+  perModelTimeoutMs?: number;
+  maxOutputTokens?: number;
+  allowCustomModelOverride?: boolean;
+}
+
+async function generateSingleModelWithTimeout(
+  ai: GoogleGenAI,
+  modelName: string,
+  prompt: string,
+  config: GenerateContentConfig,
+  timeoutMs: number
+): Promise<string> {
+  const controller = new AbortController();
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+
+  const requestPromise = ai.models.generateContent({
+    model: modelName,
+    contents: prompt,
+    config: {
+      ...config,
+      abortSignal: controller.signal,
+    },
+  });
+
+  // Prevent unhandled rejections if timeout wins the race
+  requestPromise.catch(() => {});
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timerId = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`AI_MODEL_TIMEOUT:${modelName}:${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    const response = await Promise.race([requestPromise, timeoutPromise]);
+    if (response && typeof response.text === 'string' && response.text.trim().length > 0) {
+      return response.text;
+    }
+    throw new Error(`AI_EMPTY_RESPONSE:${modelName}`);
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
 async function callBrowserGeminiText(
   systemInstruction: string,
-  prompt: string
-): Promise<string> {
-  const apiKey = getStoredApiKey();
+  prompt: string,
+  options: BrowserGeminiOptions = {}
+): Promise<AiTextResult> {
+  const apiKey = getTrimmedApiKey();
   if (!apiKey) {
     throw new Error('Chưa cấu hình Gemini API Key. Vui lòng nhập API Key cá nhân trong mục Cài đặt.');
   }
 
-  const customModel = getStoredModelId();
+  const mode: AiMode = isValidAiMode(options.mode) ? options.mode : 'fast';
+  const baseChain = AI_MODEL_CHAINS[mode];
+  const customModel = options.allowCustomModelOverride ? getStoredModelId().trim() : '';
   const modelsToTry = customModel
-    ? [customModel, ...BROWSER_MODEL_CHAIN.filter((m) => m !== customModel)]
-    : BROWSER_MODEL_CHAIN;
+    ? [customModel, ...baseChain.filter((m) => m !== customModel)]
+    : baseChain;
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
+  const baseConfig: GenerateContentConfig = {
+    systemInstruction,
+    ...(typeof options.maxOutputTokens === 'number' && options.maxOutputTokens > 0
+      ? { maxOutputTokens: options.maxOutputTokens }
+      : {}),
+  };
 
+  const startedAt = Date.now();
   let lastError: unknown = null;
 
-  for (const modelName of modelsToTry) {
+  for (let idx = 0; idx < modelsToTry.length; idx += 1) {
+    const modelName = modelsToTry[idx];
+    const timeoutMs = getModelTimeoutMs(modelName, options.perModelTimeoutMs);
+
     try {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: prompt,
-        config: { systemInstruction },
-      });
-      if (response && typeof response.text === 'string' && response.text.trim().length > 0) {
-        return response.text;
-      }
+      const text = await generateSingleModelWithTimeout(
+        ai,
+        modelName,
+        prompt,
+        baseConfig,
+        timeoutMs
+      );
+      return {
+        text,
+        modelUsed: modelName,
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        fallbackUsed: idx > 0,
+        fromCache: false,
+      };
     } catch (err: unknown) {
       lastError = err;
-      const errMsg = err instanceof Error ? err.message.toLowerCase() : '';
-      if (errMsg.includes('api key not valid') || errMsg.includes('401')) {
+      if (isInvalidApiKeyError(err)) {
         throw new Error('Gemini API Key cá nhân không hợp lệ. Vui lòng kiểm tra lại trong mục Cài đặt.');
       }
-      continue;
+      if (shouldJumpToNextModel(err)) {
+        continue;
+      }
+      throw err;
     }
   }
 
   throw lastError instanceof Error
     ? new Error(`Không thể kết nối trực tiếp tới Gemini AI: ${lastError.message}`)
-    : new Error('Không thể kết nối tới các model Gemini (3.1 / 3.5). Vui lòng thử lại sau.');
+    : new Error('Không thể kết nối tới các model Gemini. Vui lòng thử lại sau.');
 }
 
 async function callBrowserGeminiFallback(payload: DiagnoseRequest): Promise<DiagnoseResponse> {
+  const effectiveMode = resolveAiMode(payload.mode);
   const { systemInstruction, prompt } = buildBrowserDiagnosePrompt(payload);
-  const answer = await callBrowserGeminiText(systemInstruction, prompt);
-  return { answer };
+  const result = await callBrowserGeminiText(systemInstruction, prompt, {
+    mode: effectiveMode,
+    allowCustomModelOverride: !payload.mode,
+  });
+  return {
+    answer: result.text,
+    text: result.text,
+    modelUsed: result.modelUsed,
+    latencyMs: result.latencyMs,
+    fallbackUsed: result.fallbackUsed,
+    fromCache: false,
+  };
 }
 
 async function callBrowserSummarizeMistakesFallback(
@@ -231,9 +492,20 @@ async function callBrowserSummarizeMistakesFallback(
   if (!Array.isArray(payload.wrongItems) || payload.wrongItems.length === 0) {
     throw new Error('Thiếu danh sách câu sai để AI tổng kết.');
   }
+  const effectiveMode = resolveAiMode(payload.mode);
   const { systemInstruction, prompt } = buildBrowserSummarizeMistakesPrompt(payload);
-  const summary = await callBrowserGeminiText(systemInstruction, prompt);
-  return { summary };
+  const result = await callBrowserGeminiText(systemInstruction, prompt, {
+    mode: effectiveMode,
+    allowCustomModelOverride: !payload.mode,
+  });
+  return {
+    summary: result.text,
+    text: result.text,
+    modelUsed: result.modelUsed,
+    latencyMs: result.latencyMs,
+    fallbackUsed: result.fallbackUsed,
+    fromCache: false,
+  };
 }
 
 async function callBrowserTranslateFallback(
@@ -244,19 +516,60 @@ async function callBrowserTranslateFallback(
     throw new Error('Thiếu nội dung câu hỏi cần dịch.');
   }
   const { systemInstruction, prompt } = buildBrowserTranslatePrompt(sourcePrompt);
-  const rawTranslation = await callBrowserGeminiText(systemInstruction, prompt);
-  const translation = cleanBrowserTranslationOutput(rawTranslation);
+  const result = await callBrowserGeminiText(systemInstruction, prompt, {
+    mode: 'fast',
+    perModelTimeoutMs: TRANSLATE_TIMEOUT_MS,
+    maxOutputTokens: TRANSLATE_MAX_OUTPUT_TOKENS,
+    allowCustomModelOverride: false,
+  });
+  const translation = cleanBrowserTranslationOutput(result.text);
   if (!translation) {
     throw new Error('Không nhận được bản dịch hợp lệ từ Gemini AI.');
   }
-  return { translation };
+  return {
+    translation,
+    text: translation,
+    modelUsed: result.modelUsed,
+    latencyMs: result.latencyMs,
+    fallbackUsed: result.fallbackUsed,
+    fromCache: false,
+  };
+}
+
+async function runBrowserFallbackForEndpoint<TReq, TRes>(
+  endpoint: string,
+  payload: TReq
+): Promise<TRes | null> {
+  if (endpoint.endsWith('/api/ai/diagnose')) {
+    return (await callBrowserGeminiFallback(payload as unknown as DiagnoseRequest)) as unknown as TRes;
+  }
+  if (endpoint.endsWith('/api/ai/summarize-mistakes')) {
+    return (await callBrowserSummarizeMistakesFallback(
+      payload as unknown as SummarizeMistakesRequest
+    )) as unknown as TRes;
+  }
+  if (endpoint.endsWith('/api/ai/translate')) {
+    return (await callBrowserTranslateFallback(
+      payload as unknown as TranslateQuestionRequest
+    )) as unknown as TRes;
+  }
+  return null;
 }
 
 export async function postAiJson<TReq, TRes>(
   endpoint: string,
   payload: TReq
 ): Promise<TRes> {
-  const apiKey = getStoredApiKey();
+  const apiKey = getTrimmedApiKey();
+
+  if (shouldSkipBackendFetch(apiKey)) {
+    const directRes = await runBrowserFallbackForEndpoint<TReq, TRes>(endpoint, payload);
+    if (directRes !== null) {
+      return directRes;
+    }
+    throw new Error('Không tìm thấy dịch vụ AI trên máy chủ tĩnh.');
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -272,35 +585,18 @@ export async function postAiJson<TReq, TRes>(
       body: JSON.stringify(payload),
     });
   } catch {
-    if (endpoint.endsWith('/api/ai/diagnose')) {
-      return (await callBrowserGeminiFallback(payload as unknown as DiagnoseRequest)) as unknown as TRes;
-    }
-    if (endpoint.endsWith('/api/ai/summarize-mistakes')) {
-      return (await callBrowserSummarizeMistakesFallback(
-        payload as unknown as SummarizeMistakesRequest
-      )) as unknown as TRes;
-    }
-    if (endpoint.endsWith('/api/ai/translate')) {
-      return (await callBrowserTranslateFallback(
-        payload as unknown as TranslateQuestionRequest
-      )) as unknown as TRes;
+    const fallbackRes = await runBrowserFallbackForEndpoint<TReq, TRes>(endpoint, payload);
+    if (fallbackRes !== null) {
+      return fallbackRes;
     }
     throw new Error('Không thể kết nối tới máy chủ AI. Vui lòng kiểm tra kết nối mạng.');
   }
 
   if (response.status === 404 || response.status === 405) {
-    if (endpoint.endsWith('/api/ai/diagnose')) {
-      return (await callBrowserGeminiFallback(payload as unknown as DiagnoseRequest)) as unknown as TRes;
-    }
-    if (endpoint.endsWith('/api/ai/summarize-mistakes')) {
-      return (await callBrowserSummarizeMistakesFallback(
-        payload as unknown as SummarizeMistakesRequest
-      )) as unknown as TRes;
-    }
-    if (endpoint.endsWith('/api/ai/translate')) {
-      return (await callBrowserTranslateFallback(
-        payload as unknown as TranslateQuestionRequest
-      )) as unknown as TRes;
+    backendUnavailable = true;
+    const fallbackRes = await runBrowserFallbackForEndpoint<TReq, TRes>(endpoint, payload);
+    if (fallbackRes !== null) {
+      return fallbackRes;
     }
     throw new Error('Không tìm thấy dịch vụ AI trên máy chủ tĩnh.');
   }
@@ -314,7 +610,10 @@ export async function postAiJson<TReq, TRes>(
 
   if (!response.ok) {
     const serverError =
-      typeof data === 'object' && data !== null && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+      typeof data === 'object' &&
+      data !== null &&
+      'error' in data &&
+      typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : undefined;
     throw buildVietnameseHttpError(response.status, serverError);
@@ -323,23 +622,162 @@ export async function postAiJson<TReq, TRes>(
   return data as TRes;
 }
 
-export async function diagnoseGrammar(payload: DiagnoseRequest): Promise<string> {
-  const res = await postAiJson<DiagnoseRequest, DiagnoseResponse>('/api/ai/diagnose', payload);
-  return res.answer;
+function extractQuestionId(question: unknown): string | null {
+  if (typeof question === 'object' && question !== null && 'id' in question) {
+    const id = (question as { id: unknown }).id;
+    if (typeof id === 'string' && id.trim().length > 0) {
+      return id.trim();
+    }
+  }
+  return null;
 }
 
-export async function summarizeMistakes(payload: SummarizeMistakesRequest): Promise<string> {
+function normalizeAiTextResult(
+  fallbackText: string,
+  metaSource: {
+    text?: string;
+    modelUsed?: string;
+    latencyMs?: number;
+    fallbackUsed?: boolean;
+    fromCache?: boolean;
+  },
+  fallbackLatencyMs: number,
+  defaultModel: string
+): AiTextResult {
+  const text =
+    typeof metaSource.text === 'string' && metaSource.text.length > 0
+      ? metaSource.text
+      : fallbackText;
+  return {
+    text,
+    modelUsed:
+      typeof metaSource.modelUsed === 'string' && metaSource.modelUsed.trim().length > 0
+        ? metaSource.modelUsed.trim()
+        : defaultModel,
+    latencyMs:
+      typeof metaSource.latencyMs === 'number' && Number.isFinite(metaSource.latencyMs)
+        ? Math.max(0, Math.round(metaSource.latencyMs))
+        : Math.max(0, Math.round(fallbackLatencyMs)),
+    ...(typeof metaSource.fallbackUsed === 'boolean'
+      ? { fallbackUsed: metaSource.fallbackUsed }
+      : {}),
+    ...(typeof metaSource.fromCache === 'boolean' ? { fromCache: metaSource.fromCache } : {}),
+  };
+}
+
+export async function diagnoseGrammarWithMeta(payload: DiagnoseRequest): Promise<AiTextResult> {
+  const effectiveMode = resolveAiMode(payload.mode);
+  const hasFollowUp =
+    typeof payload.followUpMessage === 'string' && payload.followUpMessage.trim().length > 0;
+  const questionId = !hasFollowUp ? extractQuestionId(payload.question) : null;
+  const cacheKey = questionId
+    ? buildAiDiagnosisCacheKey(questionId, payload.userAnswer, effectiveMode)
+    : null;
+
+  if (cacheKey && !payload.bypassCache) {
+    const cached = getCachedAiDiagnosis(cacheKey);
+    if (cached) {
+      return {
+        text: cached.text,
+        modelUsed: cached.modelUsed,
+        latencyMs: 0,
+        fallbackUsed: cached.fallbackUsed,
+        fromCache: true,
+      };
+    }
+  }
+
+  const startedAt = Date.now();
+  const res = await postAiJson<DiagnoseRequest, DiagnoseResponse>('/api/ai/diagnose', {
+    ...payload,
+    mode: effectiveMode,
+  });
+
+  const result = normalizeAiTextResult(
+    res.answer,
+    res,
+    Date.now() - startedAt,
+    AI_MODEL_CHAINS[effectiveMode][0]
+  );
+
+  if (cacheKey && result.text.trim().length > 0) {
+    saveCachedAiDiagnosis(cacheKey, {
+      text: result.text,
+      modelUsed: result.modelUsed,
+      latencyMs: result.latencyMs,
+      mode: effectiveMode,
+      fallbackUsed: result.fallbackUsed,
+    });
+  }
+
+  return result;
+}
+
+export async function summarizeMistakesWithMeta(
+  payload: SummarizeMistakesRequest
+): Promise<AiTextResult> {
+  const effectiveMode = resolveAiMode(payload.mode);
+  const startedAt = Date.now();
   const res = await postAiJson<SummarizeMistakesRequest, SummarizeMistakesResponse>(
     '/api/ai/summarize-mistakes',
-    payload
+    {
+      ...payload,
+      mode: effectiveMode,
+    }
   );
-  return res.summary;
+  return normalizeAiTextResult(
+    res.summary,
+    res,
+    Date.now() - startedAt,
+    AI_MODEL_CHAINS[effectiveMode][0]
+  );
 }
 
-export async function translateQuestionPrompt(payload: TranslateQuestionRequest): Promise<string> {
+export async function translateQuestionPromptWithMeta(
+  payload: TranslateQuestionRequest
+): Promise<AiTextResult> {
+  const startedAt = Date.now();
   const res = await postAiJson<TranslateQuestionRequest, TranslateQuestionResponse>(
     '/api/ai/translate',
     payload
   );
-  return res.translation;
+  return normalizeAiTextResult(
+    res.translation,
+    res,
+    Date.now() - startedAt,
+    AI_MODEL_CHAINS.fast[0]
+  );
+}
+
+export function diagnoseGrammar(
+  payload: DiagnoseRequest & { includeMeta: true }
+): Promise<AiTextResult>;
+export function diagnoseGrammar(payload: DiagnoseRequest): Promise<string>;
+export async function diagnoseGrammar(
+  payload: DiagnoseRequest & { includeMeta?: boolean }
+): Promise<string | AiTextResult> {
+  const result = await diagnoseGrammarWithMeta(payload);
+  return payload.includeMeta ? result : result.text;
+}
+
+export function summarizeMistakes(
+  payload: SummarizeMistakesRequest & { includeMeta: true }
+): Promise<AiTextResult>;
+export function summarizeMistakes(payload: SummarizeMistakesRequest): Promise<string>;
+export async function summarizeMistakes(
+  payload: SummarizeMistakesRequest & { includeMeta?: boolean }
+): Promise<string | AiTextResult> {
+  const result = await summarizeMistakesWithMeta(payload);
+  return payload.includeMeta ? result : result.text;
+}
+
+export function translateQuestionPrompt(
+  payload: TranslateQuestionRequest & { includeMeta: true }
+): Promise<AiTextResult>;
+export function translateQuestionPrompt(payload: TranslateQuestionRequest): Promise<string>;
+export async function translateQuestionPrompt(
+  payload: TranslateQuestionRequest & { includeMeta?: boolean }
+): Promise<string | AiTextResult> {
+  const result = await translateQuestionPromptWithMeta(payload);
+  return payload.includeMeta ? result : result.text;
 }

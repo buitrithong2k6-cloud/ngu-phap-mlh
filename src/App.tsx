@@ -12,6 +12,7 @@ import {
   LayoutGrid, Star, ClipboardCheck, Languages, MoreVertical
 } from 'lucide-react';
 import type {
+  AiMode,
   AttemptStatus,
   TopicPack,
   QuestionAttempt,
@@ -44,6 +45,11 @@ import {
   resetWrongAttemptsInTopic,
   getCachedTranslation,
   saveCachedTranslation,
+  buildAiDiagnosisCacheKey,
+  getCachedAiDiagnosis,
+  saveCachedAiDiagnosis,
+  getStoredAiMode,
+  saveStoredAiMode,
 } from './services/dbService';
 import { gradeQuestion, type GradeResult } from './services/gradingEngine';
 import {
@@ -80,6 +86,93 @@ function formatStaticExplanation(raw: string): string[] {
     .filter((line) => line.length > 0);
 }
 
+interface AiMessageMeta {
+  modelUsed: string;
+  latencyMs: number;
+  mode: AiMode;
+  fallbackUsed?: boolean;
+  fromCache?: boolean;
+}
+
+interface AiPanelMessage extends ChatHistoryMessage {
+  meta?: AiMessageMeta;
+}
+
+interface AiModeOptionMeta {
+  id: AiMode;
+  icon: string;
+  name: string;
+  pillLabel: string;
+  description: string;
+  compactDetail: string;
+}
+
+const AI_MODE_OPTIONS: readonly AiModeOptionMeta[] = [
+  {
+    id: 'fast',
+    icon: '⚡',
+    name: 'Nhanh',
+    pillLabel: '⚡ Nhanh (3.1)',
+    description: '3.1 / 3.5 Flash Lite · 1.000 lượt/ngày (Mặc định)',
+    compactDetail: '3.1 / 3.5 Flash Lite · 1.000/ngày',
+  },
+  {
+    id: 'advanced',
+    icon: '✨',
+    name: 'Nâng cao',
+    pillLabel: '✨ Nâng cao (3.8)',
+    description: '3.8 Flash · 20 lượt/ngày (Câu bẫy khó)',
+    compactDetail: '3.8 Flash · 20/ngày',
+  },
+  {
+    id: 'deep',
+    icon: '🧠',
+    name: 'Chuyên sâu',
+    pillLabel: '🧠 Chuyên sâu (4H)',
+    description: '4 Hydrogen · 20 lượt/ngày (Phân tích sâu)',
+    compactDetail: '4 Hydrogen · 20/ngày',
+  },
+];
+
+function getAiModeOption(mode: AiMode): AiModeOptionMeta {
+  return AI_MODE_OPTIONS.find((opt) => opt.id === mode) ?? AI_MODE_OPTIONS[0];
+}
+
+function formatAiModelDisplay(
+  modelUsed: string,
+  mode: AiMode
+): { icon: string; label: string; shortVersion: string } {
+  const normalized = modelUsed.trim().toLowerCase();
+  if (normalized.includes('3.1') && normalized.includes('lite')) {
+    return { icon: '⚡', label: '3.1 Flash Lite', shortVersion: '3.1' };
+  }
+  if (normalized.includes('3.5') && normalized.includes('lite')) {
+    return { icon: '⚡', label: '3.5 Flash Lite', shortVersion: '3.5' };
+  }
+  if (normalized.includes('3.8')) {
+    return { icon: '✨', label: '3.8 Flash', shortVersion: '3.8' };
+  }
+  if (normalized.includes('3.6')) {
+    return { icon: '✨', label: '3.6 Flash', shortVersion: '3.6' };
+  }
+  if (normalized.includes('hydrogen') || normalized.includes('4-h')) {
+    return { icon: '🧠', label: '4 Hydrogen', shortVersion: '4H' };
+  }
+  const modeOpt = getAiModeOption(mode);
+  const cleaned = modelUsed.replace(/^models\//i, '').trim() || modeOpt.name;
+  return { icon: modeOpt.icon, label: cleaned, shortVersion: cleaned };
+}
+
+function formatAiMetaBadge(meta: AiMessageMeta): string {
+  if (meta.fromCache) {
+    return '⚡ Đã lưu đệm';
+  }
+  const { icon, label, shortVersion } = formatAiModelDisplay(meta.modelUsed, meta.mode);
+  const seconds = (Math.max(100, meta.latencyMs) / 1000).toFixed(1);
+  const fallbackSuffix = meta.fallbackUsed ? ` · Tự chuyển về ${shortVersion}` : '';
+  return `${icon} ${label} · ${seconds}s${fallbackSuffix}`;
+}
+
 export default function App() {
   const [topics, setTopics] = useState<TopicPack[]>([]);
   const [attempts, setAttempts] = useState<QuestionAttempt[]>([]);
@@ -104,11 +197,17 @@ export default function App() {
   const translationRequestIdRef = useRef(0);
 
   // AI Diagnostic State
+  const [aiMode, setAiMode] = useState<AiMode>(() => getStoredAiMode());
+  const [aiModePopoverAnchor, setAiModePopoverAnchor] = useState<'header' | 'composer' | null>(null);
+  const [lastAiAnalysisMode, setLastAiAnalysisMode] = useState<AiMode | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiResponse, setAiResponse] = useState<string>('');
+  const [aiError, setAiError] = useState<string>('');
   const [aiPrompt, setAiPrompt] = useState<string>('');
-  const [aiChatHistory, setAiChatHistory] = useState<ChatHistoryMessage[]>([]);
+  const [aiChatHistory, setAiChatHistory] = useState<AiPanelMessage[]>([]);
   const [showAiPanel, setShowAiPanel] = useState(false);
+  const headerModeMenuRef = useRef<HTMLDivElement | null>(null);
+  const composerModeMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Practice UX Enhancement State (Progress, Navigator, Reset, Completion Summary)
   const [sessionDrafts, setSessionDrafts] = useState<Record<string, string | string[]>>({});
@@ -125,6 +224,7 @@ export default function App() {
   // Settings & Backup State
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [modelIdInput, setModelIdInput] = useState('');
+  const [showAdvancedModelConfig, setShowAdvancedModelConfig] = useState(false);
   const [persistStatus, setPersistStatus] = useState<boolean | null>(null);
   const [backupJsonInput, setBackupJsonInput] = useState('');
   const [backupMessage, setBackupMessage] = useState('');
@@ -186,7 +286,9 @@ export default function App() {
   useEffect(() => {
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (showResetWrongConfirmModal) {
+        if (aiModePopoverAnchor) {
+          setAiModePopoverAnchor(null);
+        } else if (showResetWrongConfirmModal) {
           setShowResetWrongConfirmModal(false);
         } else if (showResetConfirmModal) {
           setShowResetConfirmModal(false);
@@ -209,6 +311,7 @@ export default function App() {
       window.removeEventListener('keydown', handleEscape);
     };
   }, [
+    aiModePopoverAnchor,
     toolsMenuOpen,
     activeToolModal,
     showNavigatorModal,
@@ -217,6 +320,81 @@ export default function App() {
     folderMenuOpen,
     topicMenuTarget,
   ]);
+
+  useEffect(() => {
+    if (!aiModePopoverAnchor) return;
+    const handlePointerDownOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      const activeContainer =
+        aiModePopoverAnchor === 'header'
+          ? headerModeMenuRef.current
+          : composerModeMenuRef.current;
+      if (activeContainer && !activeContainer.contains(target)) {
+        setAiModePopoverAnchor(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDownOutside);
+    document.addEventListener('touchstart', handlePointerDownOutside);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDownOutside);
+      document.removeEventListener('touchstart', handlePointerDownOutside);
+    };
+  }, [aiModePopoverAnchor]);
+
+  useEffect(() => {
+    if (activeToolModal === 'settings') {
+      setShowAdvancedModelConfig(getStoredModelId().trim().length > 0);
+    }
+  }, [activeToolModal]);
+
+  const handleSelectAiMode = useCallback((nextMode: AiMode) => {
+    setAiMode(nextMode);
+    saveStoredAiMode(nextMode);
+    setAiModePopoverAnchor(null);
+  }, []);
+
+  const currentAiModeOption = getAiModeOption(aiMode);
+
+  const renderAiModePopover = (anchor: 'header' | 'composer') => (
+    <div
+      role="listbox"
+      aria-label="Chọn chế độ gia sư AI"
+      className={`absolute ${
+        anchor === 'header' ? 'right-0 top-full mt-2' : 'left-0 bottom-full mb-2'
+      } w-72 sm:w-80 max-w-[calc(100vw-3rem)] z-[900] bg-es-surface border border-es-border-hairline rounded-2xl shadow-es-float p-1.5 space-y-0.5 animate-modal-in`}
+    >
+      {AI_MODE_OPTIONS.map((opt) => {
+        const isSelected = aiMode === opt.id;
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            role="option"
+            aria-selected={isSelected}
+            onClick={() => handleSelectAiMode(opt.id)}
+            className={`w-full min-h-[44px] text-left px-3 py-2.5 rounded-xl flex items-start justify-between gap-2.5 es-pressable ${
+              isSelected
+                ? 'bg-es-pastel-lavender/75 text-es-ink'
+                : 'hover:bg-es-surface-inset text-es-ink'
+            }`}
+          >
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-es-ink leading-snug">
+                {opt.icon} {opt.name}
+              </p>
+              <p className="text-xs text-es-ink-muted leading-snug mt-0.5 font-mono tabular-nums">
+                {opt.description}
+              </p>
+            </div>
+            {isSelected && (
+              <Check className="w-4 h-4 text-es-pastel-lavender-fg shrink-0 mt-0.5" />
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
 
   void folderRevision;
   const topicMetrics: TopicMetric[] = computeTopicMetrics(topics, attempts);
@@ -252,7 +430,10 @@ export default function App() {
     setIsSubmitted(false);
     setLastResult(null);
     setAiResponse('');
+    setAiError('');
     setAiChatHistory([]);
+    setLastAiAnalysisMode(null);
+    setAiModePopoverAnchor(null);
     setShowAiPanel(false);
     setAiPrompt('');
     setShowTranslation(false);
@@ -785,6 +966,7 @@ export default function App() {
       const summary = await summarizeMistakes({
         topicTitle: selectedTopic.topicTitle,
         wrongItems,
+        mode: aiMode,
       });
       setMistakeSummaryText(summary);
     } catch (err: unknown) {
@@ -794,7 +976,7 @@ export default function App() {
     } finally {
       setMistakeSummaryLoading(false);
     }
-  }, [selectedTopic, practiceSummaryStats.wrongEntries]);
+  }, [selectedTopic, practiceSummaryStats.wrongEntries, aiMode]);
 
   const canSubmitCurrent = (() => {
     if (!currentQuestion || isSubmitted) return false;
@@ -868,41 +1050,97 @@ export default function App() {
     persistSessionProgress,
   ]);
 
-  const handleAskAI = async (customExtraPrompt?: string) => {
+  const handleAskAI = async (
+    customExtraPrompt?: string,
+    options?: { modeOverride?: AiMode; reanalyze?: boolean }
+  ) => {
     if (!selectedTopic) return;
     const currentQ = selectedTopic.questions[currentQuestionIndex];
     if (!currentQ) return;
 
-    setAiLoading(true);
+    const effectiveMode = options?.modeOverride ?? aiMode;
+    const followUp = customExtraPrompt?.trim() || undefined;
+    const isReanalyze = Boolean(options?.reanalyze);
+    const uAns =
+      currentQ.type === 'mcq'
+        ? userAnswerMCQ
+        : currentQ.type === 'fill_blank'
+        ? userAnswerFill
+        : userAnswerRewrite;
+
+    setAiModePopoverAnchor(null);
+    setAiError('');
     setShowAiPanel(true);
 
-    try {
-      const uAns =
-        currentQ.type === 'mcq'
-          ? userAnswerMCQ
-          : currentQ.type === 'fill_blank'
-          ? userAnswerFill
-          : userAnswerRewrite;
+    const cacheKey = !followUp
+      ? buildAiDiagnosisCacheKey(currentQ.id, uAns, effectiveMode)
+      : null;
 
-      const followUp = customExtraPrompt?.trim() || undefined;
-      const resp = await diagnoseGrammar({
+    if (cacheKey) {
+      const cached = getCachedAiDiagnosis(cacheKey);
+      if (cached) {
+        const cachedMeta: AiMessageMeta = {
+          modelUsed: cached.modelUsed,
+          latencyMs: 0,
+          mode: cached.mode,
+          fallbackUsed: cached.fallbackUsed,
+          fromCache: true,
+        };
+        setAiLoading(false);
+        setAiChatHistory([{ role: 'assistant', content: cached.text, meta: cachedMeta }]);
+        setAiResponse(cached.text);
+        setLastAiAnalysisMode(effectiveMode);
+        return;
+      }
+    }
+
+    const baseHistory = isReanalyze ? [] : aiChatHistory;
+    if (isReanalyze) {
+      setAiChatHistory([]);
+      setAiResponse('');
+    }
+    setAiLoading(true);
+
+    try {
+      const result = await diagnoseGrammar({
         question: currentQ,
         userAnswer: uAns,
         followUpMessage: followUp,
-        chatHistory: aiChatHistory,
+        chatHistory: baseHistory.map(({ role, content }) => ({ role, content })),
+        mode: effectiveMode,
+        includeMeta: true,
       });
 
-      const nextHistory: ChatHistoryMessage[] = [
-        ...aiChatHistory,
+      if (cacheKey && result.text.trim().length > 0) {
+        saveCachedAiDiagnosis(cacheKey, {
+          text: result.text,
+          modelUsed: result.modelUsed,
+          latencyMs: result.latencyMs,
+          mode: effectiveMode,
+          fallbackUsed: result.fallbackUsed,
+        });
+      }
+
+      const meta: AiMessageMeta = {
+        modelUsed: result.modelUsed,
+        latencyMs: result.latencyMs,
+        mode: effectiveMode,
+        fallbackUsed: result.fallbackUsed,
+        fromCache: result.fromCache,
+      };
+
+      const nextHistory: AiPanelMessage[] = [
+        ...baseHistory,
         ...(followUp ? [{ role: 'user' as const, content: followUp }] : []),
-        { role: 'assistant' as const, content: resp },
+        { role: 'assistant' as const, content: result.text, meta },
       ];
       setAiChatHistory(nextHistory);
-      setAiResponse(resp);
+      setAiResponse(result.text);
+      setLastAiAnalysisMode(effectiveMode);
       if (followUp) setAiPrompt('');
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Không thể lấy phản hồi từ AI.';
-      setAiResponse(`Lỗi: ${message}`);
+      setAiError(message);
     } finally {
       setAiLoading(false);
     }
@@ -968,6 +1206,7 @@ export default function App() {
 
   const isAnyModalOpen =
     activeToolModal !== null ||
+    aiModePopoverAnchor !== null ||
     showTopicModal ||
     showCreateFolderModal ||
     showNavigatorModal ||
@@ -2369,7 +2608,10 @@ export default function App() {
                                 Cần phân tích sâu hơn lỗi sai cá nhân?
                               </p>
                               <p className="text-xs text-es-ink-muted">
-                                Chỉ gọi Gemini API khi bạn bấm nút, giữ tiết kiệm hạn mức.
+                                Chỉ gọi Gemini API khi bạn bấm nút · Chế độ đang chọn:{' '}
+                                <span className="font-semibold text-es-ink">
+                                  {currentAiModeOption.pillLabel}
+                                </span>
                               </p>
                             </div>
                             <button
@@ -2378,7 +2620,7 @@ export default function App() {
                               className="min-h-[44px] px-4 py-2.5 rounded-xl bg-es-surface border border-es-pastel-lavender-fg/25 text-es-pastel-lavender-fg hover:bg-es-pastel-lavender shadow-es-card text-sm font-semibold whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-2 es-pressable"
                             >
                               <MessageSquareText className="w-4 h-4 shrink-0" />
-                              <span>Đánh giá lỗi sai bằng AI (3.1/3.5)</span>
+                              <span>Đánh giá lỗi sai bằng AI</span>
                             </button>
                           </div>
                         ) : (
@@ -2386,14 +2628,63 @@ export default function App() {
                             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-es-pastel-lavender-fg/15">
                               <h3 className="text-sm font-bold text-es-pastel-lavender-fg flex items-center gap-2">
                                 <MessageSquareText className="w-4 h-4 shrink-0" />
-                                <span>Đánh giá lỗi sai bằng AI (3.1/3.5)</span>
+                                <span>Phân tích từ gia sư AI</span>
                               </h3>
-                              <span className="text-xs font-mono text-es-pastel-lavender-fg/80">
-                                {aiLoading ? 'Đang phản hồi...' : 'Hỏi đáp trực tiếp'}
-                              </span>
+
+                              {/* Compact Gemini-style Mode Pill Selector (Top-Right) */}
+                              <div ref={headerModeMenuRef} className="relative shrink-0">
+                                <button
+                                  type="button"
+                                  aria-haspopup="listbox"
+                                  aria-expanded={aiModePopoverAnchor === 'header'}
+                                  aria-label={`Chọn chế độ AI, hiện tại: ${currentAiModeOption.pillLabel}`}
+                                  onClick={() =>
+                                    setAiModePopoverAnchor((prev) =>
+                                      prev === 'header' ? null : 'header'
+                                    )
+                                  }
+                                  className="min-h-[36px] px-3 rounded-full bg-[var(--es-surface-inset)] border border-es-border-hairline hover:bg-es-surface text-xs font-semibold text-es-ink inline-flex items-center gap-1.5 whitespace-nowrap es-pressable"
+                                >
+                                  <span>{currentAiModeOption.pillLabel}</span>
+                                  <ChevronDown
+                                    className={`w-3.5 h-3.5 text-es-ink-muted transition-transform duration-150 ${
+                                      aiModePopoverAnchor === 'header' ? 'rotate-180' : ''
+                                    }`}
+                                  />
+                                </button>
+                                {aiModePopoverAnchor === 'header' && renderAiModePopover('header')}
+                              </div>
                             </div>
 
-                            {/* Chat Messages + Smooth Loading Skeleton */}
+                            {/* Mode-switched re-analyze prompt */}
+                            {!aiLoading &&
+                              lastAiAnalysisMode !== null &&
+                              lastAiAnalysisMode !== aiMode && (
+                                <div className="rounded-xl bg-es-surface/90 border border-es-pastel-lavender-fg/20 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                                  <p className="text-xs text-es-ink-muted leading-snug">
+                                    Đã chọn{' '}
+                                    <span className="font-semibold text-es-ink">
+                                      {currentAiModeOption.pillLabel}
+                                    </span>
+                                    . Bạn có thể hỏi tiếp ngay hoặc chạy lại phân tích.
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleAskAI(undefined, {
+                                        modeOverride: aiMode,
+                                        reanalyze: true,
+                                      })
+                                    }
+                                    className="min-h-[36px] px-3 py-1.5 rounded-xl bg-es-pastel-lavender-fg hover:opacity-90 text-es-surface text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 es-pressable"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Phân tích lại bằng chế độ này</span>
+                                  </button>
+                                </div>
+                              )}
+
+                            {/* Chat Messages + Loading & Error States */}
                             <div className="space-y-3">
                               {aiChatHistory.map((msg, idx) => (
                                 <div
@@ -2404,9 +2695,29 @@ export default function App() {
                                       : 'bg-es-surface border-es-border-hairline text-es-ink'
                                   }`}
                                 >
-                                  <p className="text-xs font-semibold mb-1.5 text-es-pastel-lavender-fg">
-                                    {msg.role === 'user' ? 'Câu hỏi của bạn' : 'Phân tích từ gia sư AI'}
-                                  </p>
+                                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-2">
+                                    <p className="text-xs font-semibold text-es-pastel-lavender-fg">
+                                      {msg.role === 'user'
+                                        ? 'Câu hỏi của bạn'
+                                        : 'Phân tích từ gia sư AI'}
+                                    </p>
+                                    {msg.role === 'assistant' && msg.meta && (
+                                      <span
+                                        title={
+                                          msg.meta.fromCache
+                                            ? `Đã lưu đệm cục bộ · ${formatAiModelDisplay(msg.meta.modelUsed, msg.meta.mode).label}`
+                                            : msg.meta.modelUsed
+                                        }
+                                        className={`font-mono tabular-nums text-[11px] font-medium ${
+                                          msg.meta.fromCache
+                                            ? 'text-es-pastel-mint-fg'
+                                            : 'text-es-ink-subtle'
+                                        }`}
+                                      >
+                                        {formatAiMetaBadge(msg.meta)}
+                                      </span>
+                                    )}
+                                  </div>
                                   {msg.role === 'user' ? (
                                     <div>{msg.content}</div>
                                   ) : (
@@ -2415,73 +2726,129 @@ export default function App() {
                                 </div>
                               ))}
 
-                              {!aiLoading && aiChatHistory.length === 0 && aiResponse && (
-                                <div
-                                  className={`rounded-xl p-4 text-sm leading-relaxed border ${
-                                    aiResponse.startsWith('Lỗi:')
-                                      ? 'bg-es-pastel-rose border-es-pastel-rose-fg/25 text-es-pastel-rose-fg whitespace-pre-wrap'
-                                      : 'bg-es-surface border-es-border-hairline text-es-ink'
-                                  }`}
-                                >
-                                  {aiResponse.startsWith('Lỗi:') ? (
-                                    aiResponse
-                                  ) : (
-                                    <FormattedAiText content={aiResponse} className="text-es-ink" />
-                                  )}
+                              {!aiLoading && aiChatHistory.length === 0 && aiResponse && !aiError && (
+                                <div className="rounded-xl p-4 text-sm leading-relaxed border bg-es-surface border-es-border-hairline text-es-ink">
+                                  <FormattedAiText content={aiResponse} className="text-es-ink" />
+                                </div>
+                              )}
+
+                              {!aiLoading && aiError && (
+                                <div className="bg-es-pastel-rose border border-es-pastel-rose-fg/25 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                  <p className="text-sm text-es-pastel-rose-fg leading-relaxed">
+                                    {aiError}
+                                  </p>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    {aiError.toLowerCase().includes('api key') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSettingsSavedMessage('');
+                                          setActiveToolModal('settings');
+                                        }}
+                                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-es-surface border border-es-pastel-rose-fg/25 text-es-pastel-rose-fg hover:bg-es-pastel-rose text-xs font-semibold whitespace-nowrap es-pressable"
+                                      >
+                                        Cài đặt AI
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void (aiPrompt.trim()
+                                          ? handleAskAI(aiPrompt)
+                                          : handleAskAI(undefined, {
+                                              modeOverride: aiMode,
+                                              reanalyze: aiChatHistory.length === 0,
+                                            }))
+                                      }
+                                      className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-es-surface border border-es-pastel-rose-fg/25 text-es-pastel-rose-fg hover:bg-es-pastel-rose text-xs font-semibold whitespace-nowrap es-pressable"
+                                    >
+                                      Thử lại
+                                    </button>
+                                  </div>
                                 </div>
                               )}
 
                               {aiLoading && (
                                 <div
-                                  className="bg-es-surface/90 border border-es-border-hairline rounded-xl p-4 space-y-3"
+                                  className="bg-es-surface/95 border border-es-border-hairline rounded-xl p-4 space-y-3"
                                   aria-busy="true"
                                   aria-label="Đang tải phân tích từ AI"
                                 >
-                                  <div className="h-3.5 w-36 bg-es-pastel-lavender rounded animate-pulse" />
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-semibold text-es-pastel-lavender-fg">
+                                      Đang phân tích bằng {currentAiModeOption.pillLabel}...
+                                    </span>
+                                  </div>
                                   <div className="space-y-2">
-                                    <div className="h-3 w-full bg-es-pastel-lavender/80 rounded animate-pulse" />
-                                    <div className="h-3 w-11/12 bg-es-pastel-lavender/80 rounded animate-pulse" />
-                                    <div className="h-3 w-4/5 bg-es-pastel-lavender/80 rounded animate-pulse" />
+                                    <div className="h-3 w-full bg-es-surface-inset rounded" />
+                                    <div className="h-3 w-11/12 bg-es-surface-inset rounded" />
+                                    <div className="h-3 w-4/5 bg-es-surface-inset rounded" />
                                   </div>
                                   <div className="pt-1 space-y-2">
-                                    <div className="h-3 w-5/6 bg-es-pastel-lavender/80 rounded animate-pulse" />
-                                    <div className="h-3 w-2/3 bg-es-pastel-lavender/80 rounded animate-pulse" />
+                                    <div className="h-3 w-5/6 bg-es-surface-inset rounded" />
+                                    <div className="h-3 w-2/3 bg-es-surface-inset rounded" />
                                   </div>
                                 </div>
                               )}
                             </div>
 
-                            {/* Follow-up Question Input */}
-                            <div className="flex items-center gap-2 pt-1">
-                              <input
-                                type="text"
-                                data-ai-input="true"
-                                placeholder="Đặt câu hỏi thêm về điểm ngữ pháp này..."
-                                value={aiPrompt}
-                                onChange={(e) => setAiPrompt(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (
-                                    e.key === 'Enter' &&
-                                    !e.nativeEvent.isComposing &&
-                                    aiPrompt.trim() &&
-                                    !aiLoading
-                                  ) {
-                                    e.preventDefault();
-                                    void handleAskAI(aiPrompt);
+                            {/* Follow-up Question Input + Inline Mode Pill Selector */}
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-1">
+                              <div ref={composerModeMenuRef} className="relative shrink-0">
+                                <button
+                                  type="button"
+                                  aria-haspopup="listbox"
+                                  aria-expanded={aiModePopoverAnchor === 'composer'}
+                                  aria-label={`Chế độ cho câu hỏi tiếp theo: ${currentAiModeOption.pillLabel}`}
+                                  onClick={() =>
+                                    setAiModePopoverAnchor((prev) =>
+                                      prev === 'composer' ? null : 'composer'
+                                    )
                                   }
-                                }}
-                                className="flex-1 min-h-[44px] bg-es-surface border border-es-border-hairline rounded-xl px-4 py-2 text-sm text-es-ink placeholder:text-es-ink-subtle focus:outline-none focus:border-es-pastel-lavender-fg focus:ring-2 focus:ring-es-pastel-lavender-fg/20"
-                              />
-                              <button
-                                type="button"
-                                aria-label="Gửi câu hỏi cho AI"
-                                disabled={aiLoading || !aiPrompt.trim()}
-                                onClick={() => void handleAskAI(aiPrompt)}
-                                className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-es-pastel-lavender-fg hover:opacity-90 disabled:bg-es-surface-inset disabled:text-es-ink-subtle disabled:cursor-not-allowed text-es-surface text-sm font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 es-pressable"
-                              >
-                                <Send className="w-4 h-4" />
-                                <span className="hidden sm:inline">Gửi</span>
-                              </button>
+                                  className="min-h-[36px] px-3 rounded-full bg-[var(--es-surface-inset)] border border-es-border-hairline hover:bg-es-surface text-xs font-semibold text-es-ink inline-flex items-center gap-1.5 whitespace-nowrap es-pressable"
+                                >
+                                  <span>{currentAiModeOption.pillLabel}</span>
+                                  <ChevronDown
+                                    className={`w-3.5 h-3.5 text-es-ink-muted transition-transform duration-150 ${
+                                      aiModePopoverAnchor === 'composer' ? 'rotate-180' : ''
+                                    }`}
+                                  />
+                                </button>
+                                {aiModePopoverAnchor === 'composer' &&
+                                  renderAiModePopover('composer')}
+                              </div>
+
+                              <div className="flex items-center gap-2 flex-1 min-w-[220px]">
+                                <input
+                                  type="text"
+                                  data-ai-input="true"
+                                  placeholder="Đặt câu hỏi thêm về điểm ngữ pháp này..."
+                                  value={aiPrompt}
+                                  onChange={(e) => setAiPrompt(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (
+                                      e.key === 'Enter' &&
+                                      !e.nativeEvent.isComposing &&
+                                      aiPrompt.trim() &&
+                                      !aiLoading
+                                    ) {
+                                      e.preventDefault();
+                                      void handleAskAI(aiPrompt);
+                                    }
+                                  }}
+                                  className="flex-1 min-h-[44px] bg-es-surface border border-es-border-hairline rounded-xl px-4 py-2 text-sm text-es-ink placeholder:text-es-ink-subtle focus:outline-none focus:border-es-pastel-lavender-fg focus:ring-2 focus:ring-es-pastel-lavender-fg/20"
+                                />
+                                <button
+                                  type="button"
+                                  aria-label="Gửi câu hỏi cho AI"
+                                  disabled={aiLoading || !aiPrompt.trim()}
+                                  onClick={() => void handleAskAI(aiPrompt)}
+                                  className="min-h-[44px] min-w-[44px] px-4 rounded-xl bg-es-pastel-lavender-fg hover:opacity-90 disabled:bg-es-surface-inset disabled:text-es-ink-subtle disabled:cursor-not-allowed text-es-surface text-sm font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 es-pressable"
+                                >
+                                  <Send className="w-4 h-4" />
+                                  <span className="hidden sm:inline">Gửi</span>
+                                </button>
+                              </div>
                             </div>
                           </div>
                         )}
@@ -2576,7 +2943,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Floating Modal: Cài đặt AI (API Key & Model) */}
+      {/* Floating Modal: Cài đặt AI (Mode mặc định & API Key) */}
       {activeToolModal === 'settings' && (
         <div
           role="dialog"
@@ -2587,15 +2954,15 @@ export default function App() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-es-surface border border-es-border-hairline rounded-2xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-es-float animate-modal-in"
+            className="bg-es-surface border border-es-border-hairline rounded-3xl max-w-xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-es-float animate-modal-in"
           >
             <div className="flex items-center justify-between px-6 py-4 border-b border-es-border-hairline shrink-0">
               <div>
                 <h2 id="modal-settings-title" className="text-lg font-bold text-es-ink">
-                  Cài đặt AI (API Key &amp; Model)
+                  Cài đặt AI
                 </h2>
                 <p className="text-xs text-es-ink-subtle mt-0.5">
-                  Dùng cho tính năng Đánh giá lỗi sai bằng AI (3.1/3.5), kể cả khi chạy tĩnh.
+                  Chọn chế độ gia sư mặc định và API Key cá nhân (dùng cả khi chạy tĩnh).
                 </p>
               </div>
               <button
@@ -2609,6 +2976,53 @@ export default function App() {
             </div>
 
             <div className="overflow-y-auto p-6 space-y-5">
+              {/* Quick 3-Mode Default Selector (Synced with aiMode) */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-es-ink">Chế độ AI mặc định</span>
+                  <span className="text-xs font-mono tabular-nums text-es-ink-subtle">
+                    {currentAiModeOption.pillLabel}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {AI_MODE_OPTIONS.map((opt) => {
+                    const isSelected = aiMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => {
+                          handleSelectAiMode(opt.id);
+                          setSettingsSavedMessage('');
+                        }}
+                        className={`min-h-[44px] p-3 rounded-xl border text-left transition-all es-pressable ${
+                          isSelected
+                            ? 'bg-es-pastel-lavender/75 border-es-pastel-lavender-fg/35 text-es-ink shadow-es-card'
+                            : 'bg-es-surface-inset/70 border-es-border-hairline text-es-ink-muted hover:bg-es-surface-inset hover:text-es-ink'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-sm font-semibold text-es-ink">
+                            {opt.icon} {opt.name}
+                          </span>
+                          {isSelected && (
+                            <Check className="w-4 h-4 text-es-pastel-lavender-fg shrink-0" />
+                          )}
+                        </div>
+                        <p className="text-[11px] font-mono tabular-nums text-es-ink-muted mt-1 leading-snug">
+                          {opt.compactDetail}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-xs text-es-ink-subtle">
+                  Nút Dịch nghĩa trên thẻ câu hỏi luôn dùng luồng nhanh 3.1 / 3.5 Flash Lite.
+                </p>
+              </div>
+
+              {/* Personal Gemini API Key */}
               <div className="space-y-1.5">
                 <label htmlFor="gemini-api-key" className="block text-sm font-semibold text-es-ink">
                   Gemini API Key cá nhân
@@ -2622,28 +3036,53 @@ export default function App() {
                   className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm font-mono text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
                 />
                 <p className="text-xs text-es-ink-subtle">
-                  Key chỉ lưu cục bộ trong localStorage trên trình duyệt của bạn, không gửi đi bất kỳ đâu ngoài yêu cầu Gemini.
+                  Key chỉ lưu cục bộ trong localStorage trên trình duyệt của bạn.
                 </p>
               </div>
 
-              <div className="space-y-1.5">
-                <label htmlFor="gemini-model-id" className="block text-sm font-semibold text-es-ink">
-                  Tùy chỉnh Model ID (tùy chọn)
-                </label>
-                <input
-                  id="gemini-model-id"
-                  type="text"
-                  placeholder="Mặc định: gemini-3.1-flash-lite-preview → gemini-3.5-flash-lite"
-                  value={modelIdInput}
-                  onChange={(e) => setModelIdInput(e.target.value)}
-                  className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm font-mono text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
-                />
+              {/* Advanced Optional Model Override (Collapsed by default when empty) */}
+              <div className="rounded-2xl border border-es-border-hairline bg-es-surface-inset/50 overflow-hidden">
+                <button
+                  type="button"
+                  aria-expanded={showAdvancedModelConfig}
+                  onClick={() => setShowAdvancedModelConfig((prev) => !prev)}
+                  className="w-full min-h-[44px] px-4 py-2.5 flex items-center justify-between gap-2 text-left text-xs font-semibold text-es-ink-muted hover:text-es-ink es-pressable"
+                >
+                  <span>Tùy chỉnh nâng cao (để trống để dùng theo Mode)</span>
+                  <ChevronDown
+                    className={`w-4 h-4 shrink-0 transition-transform duration-150 ${
+                      showAdvancedModelConfig ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {showAdvancedModelConfig && (
+                  <div className="px-4 pb-4 pt-1 space-y-1.5 border-t border-es-border-hairline">
+                    <label
+                      htmlFor="gemini-model-id"
+                      className="block text-xs font-semibold text-es-ink"
+                    >
+                      Model ID thủ công (tùy chọn)
+                    </label>
+                    <input
+                      id="gemini-model-id"
+                      type="text"
+                      placeholder="Để trống để tự chạy theo Mode đã chọn"
+                      value={modelIdInput}
+                      onChange={(e) => setModelIdInput(e.target.value)}
+                      className="w-full min-h-[44px] bg-es-surface border border-es-border-hairline rounded-xl px-3.5 py-2 text-xs font-mono text-es-ink placeholder:text-es-ink-subtle focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
+                    />
+                    <p className="text-[11px] text-es-ink-subtle leading-relaxed">
+                      Khuyến nghị để trống để hệ thống tự động xoay vòng model theo Mode và tránh gõ nhầm model hết hạn mức (0/0).
+                    </p>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-col sm:flex-row gap-3 pt-1">
                 <button
                   type="button"
                   onClick={() => {
+                    saveStoredAiMode(aiMode);
                     setStoredApiKey(apiKeyInput);
                     setStoredModelId(modelIdInput);
                     setSettingsSavedMessage('Đã lưu cài đặt thành công.');
@@ -2659,6 +3098,7 @@ export default function App() {
                     clearStoredModelId();
                     setApiKeyInput('');
                     setModelIdInput('');
+                    setShowAdvancedModelConfig(false);
                     setSettingsSavedMessage('Đã xóa API Key và Model tùy chỉnh.');
                   }}
                   className="min-h-[44px] px-5 py-2.5 rounded-xl bg-es-pastel-rose/70 hover:bg-es-pastel-rose border border-es-pastel-rose-fg/20 text-es-pastel-rose-fg text-sm font-semibold es-pressable"

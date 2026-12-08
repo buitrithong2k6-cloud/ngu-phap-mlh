@@ -82,3 +82,30 @@ export interface AppBackupPayload {
   sessionProgress?: SessionProgressMap;
   translations?: Record<string, string>;
 }
+
+export type AiMode = 'fast' | 'advanced' | 'deep';
+
+export interface AiModeConfig {
+  id: AiMode;
+  label: string;
+  quotaLabel: string;
+  models: readonly string[];
+}
+
+export interface AiTextResult {
+  text: string;
+  modelUsed: string;
+  latencyMs: number;
+  fallbackUsed?: boolean;
+  fromCache?: boolean;
+}
+
+export interface AiDiagnosisCacheEntry {
+  text: string;
+  modelUsed: string;
+  latencyMs: number;
+  mode: AiMode;
+  fallbackUsed?: boolean;
+  cachedAt: number;
+}
+
