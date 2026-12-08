@@ -62,6 +62,9 @@ import {
 } from './services/apiKeyStorage';
 import {
   diagnoseGrammar,
+  fetchSupportedGenerateModels,
+  fetchSupportedModelsViaServer,
+  resolveModelChain,
   summarizeMistakes,
   translateQuestionPrompt,
   type ChatHistoryMessage,
@@ -149,11 +152,17 @@ function formatAiModelDisplay(
   if (normalized.includes('3.5') && normalized.includes('lite')) {
     return { icon: '⚡', label: '3.5 Flash Lite', shortVersion: '3.5' };
   }
+  if (normalized.includes('2.5') && normalized.includes('lite')) {
+    return { icon: '⚡', label: '2.5 Flash Lite', shortVersion: '2.5' };
+  }
   if (normalized.includes('3.8')) {
     return { icon: '✨', label: '3.8 Flash', shortVersion: '3.8' };
   }
   if (normalized.includes('3.6')) {
     return { icon: '✨', label: '3.6 Flash', shortVersion: '3.6' };
+  }
+  if (normalized.includes('3-flash')) {
+    return { icon: '✨', label: '3 Flash', shortVersion: '3' };
   }
   if (normalized.includes('hydrogen') || normalized.includes('4-h')) {
     return { icon: '🧠', label: '4 Hydrogen', shortVersion: '4H' };
@@ -229,6 +238,14 @@ export default function App() {
   const [backupJsonInput, setBackupJsonInput] = useState('');
   const [backupMessage, setBackupMessage] = useState('');
   const [settingsSavedMessage, setSettingsSavedMessage] = useState('');
+  const [checkingModels, setCheckingModels] = useState(false);
+  const [modelCheckError, setModelCheckError] = useState('');
+  const [checkedModelsByMode, setCheckedModelsByMode] = useState<{
+    totalAvailable: number;
+    fast: string[];
+    advanced: string[];
+    deep: string[];
+  } | null>(null);
 
   // Topic Import State
   const [showTopicModal, setShowTopicModal] = useState(false);
@@ -345,8 +362,63 @@ export default function App() {
   useEffect(() => {
     if (activeToolModal === 'settings') {
       setShowAdvancedModelConfig(getStoredModelId().trim().length > 0);
+      setModelCheckError('');
     }
   }, [activeToolModal]);
+
+  const handleCheckAvailableModels = useCallback(async () => {
+    const keyToCheck = apiKeyInput.trim() || getStoredApiKey().trim();
+    setCheckingModels(true);
+    setModelCheckError('');
+    setCheckedModelsByMode(null);
+
+    try {
+      let availableModels: string[] = [];
+      if (keyToCheck) {
+        availableModels = await fetchSupportedGenerateModels(keyToCheck);
+      } else {
+        availableModels = await fetchSupportedModelsViaServer();
+        if (availableModels.length === 0) {
+          setModelCheckError('Vui lòng nhập Gemini API Key cá nhân để kiểm tra model khả dụng.');
+          return;
+        }
+      }
+
+      if (availableModels.length === 0) {
+        setModelCheckError('Không tìm thấy model hỗ trợ generateContent cho API Key này.');
+        return;
+      }
+
+      const availableSet = new Set(availableModels.map((m) => m.toLowerCase()));
+      const filterReal = (chain: string[]) =>
+        chain.filter((id) => availableSet.has(id.toLowerCase()));
+
+      setCheckedModelsByMode({
+        totalAvailable: availableModels.length,
+        fast: filterReal(resolveModelChain('fast', availableModels)),
+        advanced: filterReal(resolveModelChain('advanced', availableModels)),
+        deep: filterReal(resolveModelChain('deep', availableModels)),
+      });
+    } catch (err: unknown) {
+      const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+      const lower = rawMessage.toLowerCase();
+      if (
+        lower.includes('api_key_invalid') ||
+        lower.includes('api key not valid') ||
+        lower.includes('permission_denied') ||
+        lower.includes('401') ||
+        lower.includes('403')
+      ) {
+        setModelCheckError('API Key không hợp lệ hoặc không có quyền truy cập Gemini API.');
+      } else if (lower.includes('list_models_timeout') || lower.includes('timeout')) {
+        setModelCheckError('Hết thời gian kiểm tra (8s). Vui lòng kiểm tra mạng và thử lại.');
+      } else {
+        setModelCheckError(rawMessage || 'Không thể kiểm tra danh sách model lúc này.');
+      }
+    } finally {
+      setCheckingModels(false);
+    }
+  }, [apiKeyInput]);
 
   const handleSelectAiMode = useCallback((nextMode: AiMode) => {
     setAiMode(nextMode);
@@ -3023,7 +3095,7 @@ export default function App() {
               </div>
 
               {/* Personal Gemini API Key */}
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <label htmlFor="gemini-api-key" className="block text-sm font-semibold text-es-ink">
                   Gemini API Key cá nhân
                 </label>
@@ -3032,12 +3104,75 @@ export default function App() {
                   type="password"
                   placeholder="Nhập API Key (AIzaSy...)"
                   value={apiKeyInput}
-                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  onChange={(e) => {
+                    setApiKeyInput(e.target.value);
+                    setModelCheckError('');
+                    setCheckedModelsByMode(null);
+                  }}
                   className="w-full min-h-[44px] bg-es-surface-inset border border-es-border-hairline rounded-xl px-4 py-2.5 text-sm font-mono text-es-ink placeholder:text-es-ink-subtle focus:bg-es-surface focus:outline-none focus:border-es-cta focus:ring-2 focus:ring-es-cta/15"
                 />
-                <p className="text-xs text-es-ink-subtle">
-                  Key chỉ lưu cục bộ trong localStorage trên trình duyệt của bạn.
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={checkingModels}
+                    onClick={() => void handleCheckAvailableModels()}
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl bg-es-surface border border-es-border-hairline hover:bg-es-surface-inset text-xs font-semibold text-es-ink inline-flex items-center gap-1.5 disabled:opacity-60 es-pressable"
+                  >
+                    {checkingModels ? (
+                      <>
+                        <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-es-ink-muted border-t-transparent animate-spin shrink-0" />
+                        <span>Đang kiểm tra model...</span>
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 text-es-ink-muted shrink-0" />
+                        <span>Kiểm tra Model khả dụng</span>
+                      </>
+                    )}
+                  </button>
+                  <p className="text-xs text-es-ink-subtle">
+                    Key chỉ lưu cục bộ trong localStorage trên trình duyệt.
+                  </p>
+                </div>
+
+                {modelCheckError && (
+                  <div className="rounded-xl bg-es-pastel-rose/70 border border-es-pastel-rose-fg/20 px-3 py-2 text-xs font-medium text-es-pastel-rose-fg flex items-start gap-2">
+                    <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{modelCheckError}</span>
+                  </div>
+                )}
+
+                {checkedModelsByMode && (
+                  <div className="rounded-xl bg-es-surface-inset/75 border border-es-border-hairline px-3.5 py-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-es-pastel-mint-fg">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Model khả dụng theo API Key hiện tại</span>
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-es-ink-subtle">
+                        {checkedModelsByMode.totalAvailable} model
+                      </span>
+                    </div>
+                    <div className="space-y-1.5 text-[11px] leading-relaxed">
+                      {(
+                        [
+                          { key: 'fast', label: '⚡ Nhanh (fast)', ids: checkedModelsByMode.fast },
+                          { key: 'advanced', label: '✨ Nâng cao (advanced)', ids: checkedModelsByMode.advanced },
+                          { key: 'deep', label: '🧠 Chuyên sâu (deep)', ids: checkedModelsByMode.deep },
+                        ] as const
+                      ).map((group) => (
+                        <div key={group.key} className="flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-2">
+                          <span className="font-semibold text-es-ink shrink-0 sm:w-36">
+                            {group.label}:
+                          </span>
+                          <span className="font-mono text-es-ink-muted break-all">
+                            {group.ids.length > 0 ? group.ids.join(', ') : 'Không có model khớp'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Advanced Optional Model Override (Collapsed by default when empty) */}
@@ -3099,6 +3234,8 @@ export default function App() {
                     setApiKeyInput('');
                     setModelIdInput('');
                     setShowAdvancedModelConfig(false);
+                    setModelCheckError('');
+                    setCheckedModelsByMode(null);
                     setSettingsSavedMessage('Đã xóa API Key và Model tùy chỉnh.');
                   }}
                   className="min-h-[44px] px-5 py-2.5 rounded-xl bg-es-pastel-rose/70 hover:bg-es-pastel-rose border border-es-pastel-rose-fg/20 text-es-pastel-rose-fg text-sm font-semibold es-pressable"

@@ -17,5 +17,8 @@
 5. **Mobile Practice Bottom Anchored Bar Structure**:
    - Duy trì cấu trúc thanh neo đáy màn hình Làm bài gồm đủ 4 vùng (`←`, `Làm lại câu sai`, `Làm lại tất cả`, `Câu tiếp →`) để không làm phình phần đầu trang trên mobile.
 
-6. **Administrative Action Grouping via `⋮` Menu**:
-   - Mọi nhóm từ 2–3 nút thao tác quản trị (Thư mục, Bài tập con) bắt buộc gom vào nút `⋮` (`44x44px`) mở menu nổi làm mờ nền (`z-[900] bg-[#1C1B18]/35 backdrop-blur-sm`), không dàn trải thành nhiều hàng nút trên màn hình mobile.
+7. **Never hardcode single -preview Model IDs for Gemini API calls; always resolve via `resolveModelChain`**:
+   - Tuyệt đối không hardcode đơn lẻ một Model ID hậu tố `-preview` khi gọi Gemini API; luôn sử dụng `fetchSupportedGenerateModels` và `resolveModelChain` (kèm `.trim()` trên API Key và cơ chế timeout chống treo trên mạng di động) để tự động tương thích với các Model ID khả dụng mới nhất.
+
+8. **Lightweight auxiliary tasks (such as translation) must always run on the `fast` chain**:
+   - Các tác vụ nhẹ cố định như dịch nghĩa câu hỏi (`translateQuestionPrompt`) luôn chạy trên chuỗi `fast` (`3.1`/`3.5 Flash Lite`), không phụ thuộc vào `aiMode` mà người dùng đang chọn cho khung phân tích chuyên sâu.

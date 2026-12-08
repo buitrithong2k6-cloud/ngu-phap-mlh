@@ -1,5 +1,21 @@
 # CHANGELOG.md - Grammar Master MLH
 
+## [2026-12-08] - AI Speed Optimization, Dynamic ListModels Discovery & PWA v6 Upgrade (v6)
+
+### Added & Refined Features:
+- **Dynamic ListModels Discovery & 404 Fix**:
+  - Tự động dò Model ID thực tế qua endpoint `ListModels` (`fetchSupportedGenerateModels` / `resolveModelChain`), loại bỏ hoàn toàn lỗi `404 NOT_FOUND` do hậu tố `-preview` cũ.
+  - Bổ sung nút `"Kiểm tra Model khả dụng"` ngay bên dưới ô nhập API Key trong Modal Cài đặt AI để kiểm tra nhanh danh sách model theo Key cá nhân.
+- **4G Mobile Timeout Resilience & Offline Bypass**:
+  - Nới thời gian chờ hợp lý cho mạng di động: 8s cho Dịch nghĩa (`maxOutputTokens: 160`), 12s cho mode `fast`, và 18s cho mode `advanced` / `deep`.
+  - Tự động bỏ qua vòng gọi backend khi chạy trên `*.github.io` hoặc khi backend mất kết nối để gọi trực tiếp `callBrowserGeminiText`.
+  - Gom nhóm và hiển thị chi tiết các model đã thử khi toàn bộ chuỗi thất bại để hỗ trợ chẩn đoán.
+- **AI Assistant Panel Mode Selector & Caching**:
+  - Tích hợp bộ chọn Mode dạng pill dropdown (`⚡ Nhanh` / `✨ Nâng cao` / `🧠 Chuyên sâu`) trực tiếp trong khung chat Gia sư AI.
+  - Lưu đệm kết quả lời giải AI trong `localStorage` (`grammar_master_ai_cache`) và hiển thị nhãn tên model cùng thời gian phản hồi thực tế.
+- **PWA Cache v6 Bump (`public/service-worker.js`)**:
+  - Nâng `CACHE_NAME` lên `grammar-master-mlh-v6` để đảm bảo Safari iPadOS và mobile tự động xóa cache cũ và nạp bản tối ưu AI mới nhất.
+
 ## [2026-12-07] - Minimalist UI Refinements for Home, Folders, and Practice View (v5)
 
 ### Added & Refined Features:

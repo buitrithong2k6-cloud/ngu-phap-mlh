@@ -43,8 +43,22 @@ Grammar Master MLH is a progressive web application (PWA) designed for mastering
   - Displays curriculum textbook explanation panel with merged result header.
 
 ### 3.5. AI-Powered Features & Formatting (`FormattedAiText`)
-- **Sentence-level Translation**: Provided via JSON metadata or fetched via `/api/ai/translate` and permanently cached in `grammar_master_translations`.
-- **Mistake Summarization**: Analyzes overall performance and common mistakes via `/api/ai/summarize-mistakes` at the end of a topic quiz.
+- **Phân luồng 3 chế độ AI (`AiMode = 'fast' | 'advanced' | 'deep'`)**:
+  * `fast` (Nhanh · 1.000 lượt/ngày): chuỗi ưu tiên `3.1 Flash Lite` -> `3.5 Flash Lite` -> `2.5 Flash Lite` (mặc định, cố định riêng cho tính năng Dịch nghĩa câu với `maxOutputTokens: 160`).
+  * `advanced` (Nâng cao · 20 lượt/ngày/model): chuỗi `3.8 Flash` -> `3.6 Flash` -> `3 Flash` -> hạ cấp về `fast`.
+  * `deep` (Chuyên sâu · 20 lượt/ngày): chuỗi `4 Hydrogen` -> `3.8 Flash` -> hạ cấp về `fast`.
+- **Tự động dò Model ID thật (`fetchSupportedGenerateModels` / `resolveModelChain`)**:
+  * Gọi `GET https://generativelanguage.googleapis.com/v1beta/models?key=...` để lọc các model có `supportedGenerationMethods?.includes('generateContent')`, loại bỏ hậu tố `models/`, lọc bỏ model không hỗ trợ văn bản hoặc đã ngừng hỗ trợ, và cache theo phiên API Key.
+  * Khớp chuỗi theo từ khóa không phân biệt hoa thường và dự phòng thông minh (tự động thử cả bản có và không có hậu tố `-preview` để triệt tiêu hoàn toàn lỗi `404 NOT_FOUND`).
+  * Bổ sung nút `"Kiểm tra Model khả dụng"` gọn gàng ngay dưới ô nhập API Key trong Modal Cài đặt AI để kiểm tra danh sách Model ID thực tế.
+- **Tối ưu tốc độ & Chống treo trên mạng 4G**:
+  * Tự động bỏ qua vòng gọi `/api/ai/...` khi chạy trên môi trường tĩnh `*.github.io` hoặc khi `backendUnavailable = true` để gọi thẳng `callBrowserGeminiText`.
+  * Gắn `AbortController` timeout hợp lý cho thiết bị di động: **8 giây/model** cho Dịch nghĩa (`maxOutputTokens: 160`), **12 giây/model** cho mode `fast`, và **18 giây/model** cho mode `advanced` / `deep`.
+  * Khi toàn bộ chuỗi model thất bại, ghi nhận chi tiết lỗi của từng model (`timeout`, `404`, `429`, `503`, v.v.) và hiển thị ngắn gọn danh sách model đã thử để dễ chẩn đoán.
+- **Bộ nhớ đệm & Giao diện khung AI**:
+  * Lưu cache kết quả phân tích giải thích AI trong `localStorage` (`grammar_master_ai_cache`, tối đa 150 bản ghi) để truy xuất tức thì không gọi lại mạng khi xem lại câu hỏi cũ.
+  * Tích hợp bộ chọn Mode dạng pill dropdown gọn (`⚡ Nhanh` / `✨ Nâng cao` / `🧠 Chuyên sâu`) ngay bên trong khung Gia sư AI (đồng bộ với Modal Cài đặt AI).
+  * Hiển thị nhãn tên model sử dụng thực tế và thời gian phản hồi (ms/s) trong mỗi khung phản hồi của AI.
 - **LaTeX/Markdown Sanitization (`FormattedAiText.tsx`)**: Strips raw markdown (`###`, `**`), LaTeX math symbols (`$`), and arrow tokens (`\rightarrow`) to ensure clean rendering in UI.
 
 ### 3.6. Minimalist Header & Backdrop Blur Modals

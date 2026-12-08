@@ -69,23 +69,53 @@ export interface TranslateQuestionResponse {
   fromCache?: boolean;
 }
 
-export const AI_MODEL_CHAINS: Record<AiMode, readonly string[]> = {
+export const AI_MODEL_PRIORITY_KEYWORDS: Record<AiMode, readonly string[]> = {
   fast: [
-    'gemini-3.1-flash-lite-preview',
-    'gemini-3.5-flash-lite-preview',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash-lite',
   ],
   advanced: [
-    'gemini-3.8-flash-preview',
-    'gemini-3.6-flash-preview',
-    'gemini-3.1-flash-lite-preview',
-    'gemini-3.5-flash-lite-preview',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3-flash',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
   ],
   deep: [
-    'gemini-4-hydrogen-preview',
-    'gemini-3.8-flash-preview',
-    'gemini-3.1-flash-lite-preview',
-    'gemini-3.5-flash-lite-preview',
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
   ],
+};
+
+function dedupeModels(models: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of models) {
+    const cleaned = raw.replace(/^models\//i, '').trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(cleaned);
+  }
+  return result;
+}
+
+function buildFallbackChainFromKeywords(keywords: readonly string[]): string[] {
+  const expanded: string[] = [];
+  for (const keyword of keywords) {
+    expanded.push(keyword, `${keyword}-preview`);
+  }
+  return dedupeModels(expanded);
+}
+
+export const AI_MODEL_CHAINS: Record<AiMode, readonly string[]> = {
+  fast: buildFallbackChainFromKeywords(AI_MODEL_PRIORITY_KEYWORDS.fast),
+  advanced: buildFallbackChainFromKeywords(AI_MODEL_PRIORITY_KEYWORDS.advanced),
+  deep: buildFallbackChainFromKeywords(AI_MODEL_PRIORITY_KEYWORDS.deep),
 };
 
 export const AI_MODE_CONFIGS: readonly AiModeConfig[] = [
@@ -109,12 +139,288 @@ export const AI_MODE_CONFIGS: readonly AiModeConfig[] = [
   },
 ];
 
-const TRANSLATE_TIMEOUT_MS = 5000;
+const LIST_MODELS_TIMEOUT_MS = 8000;
+const TRANSLATE_TIMEOUT_MS = 8000;
 const TRANSLATE_MAX_OUTPUT_TOKENS = 160;
-const FAST_MODEL_TIMEOUT_MS = 6000;
-const ADVANCED_MODEL_TIMEOUT_MS = 8000;
+const FAST_MODE_TIMEOUT_MS = 12000;
+const ADVANCED_DEEP_MODE_TIMEOUT_MS = 18000;
+
+const NON_TEXT_MODEL_MARKERS = [
+  '-image',
+  '-tts',
+  '-live',
+  '-audio',
+  '-transcribe',
+  'embedding',
+  'imagen',
+  'veo',
+  'lyria',
+  'robotics',
+  'computer-use',
+  'aqa',
+] as const;
+
+const DEPRECATED_MODEL_MARKERS = [
+  'gemini-1.5-',
+  'gemini-2.0-',
+  'gemini-1.0-',
+] as const;
+
+const supportedModelsCache = new Map<string, string[]>();
+const supportedModelsInFlight = new Map<string, Promise<string[]>>();
 
 let backendUnavailable = false;
+
+interface ListModelsApiModel {
+  name?: unknown;
+  supportedGenerationMethods?: unknown;
+}
+
+interface ListModelsApiResponse {
+  models?: ListModelsApiModel[];
+  nextPageToken?: unknown;
+  error?: {
+    code?: unknown;
+    message?: unknown;
+    status?: unknown;
+  };
+}
+
+interface ModelAttemptFailure {
+  model: string;
+  reason: string;
+}
+
+function isSpecializedNonTextModel(modelId: string, keyword: string): boolean {
+  const lower = modelId.toLowerCase();
+  const lowerKw = keyword.toLowerCase();
+  return NON_TEXT_MODEL_MARKERS.some(
+    (marker) => lower.includes(marker) && !lowerKw.includes(marker)
+  );
+}
+
+function isDeprecatedModelId(modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  if (lower === 'gemini-pro' || lower === 'gemini-pro-vision') {
+    return true;
+  }
+  return DEPRECATED_MODEL_MARKERS.some((marker) => lower.startsWith(marker));
+}
+
+function rankKeywordMatch(modelId: string, keyword: string): number {
+  const lower = modelId.toLowerCase();
+  const kw = keyword.toLowerCase();
+  if (lower === kw) return 0;
+  if (lower === `${kw}-preview`) return 1;
+  if (lower === `${kw}-latest`) return 2;
+  if (lower.startsWith(`${kw}-`) && (kw.includes('lite') || !lower.includes('lite'))) {
+    return 3;
+  }
+  if (kw.includes('lite') || !lower.includes('lite')) {
+    return 4;
+  }
+  return 5;
+}
+
+export async function fetchSupportedGenerateModels(apiKey: string): Promise<string[]> {
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    return [];
+  }
+
+  const cached = supportedModelsCache.get(trimmedKey);
+  if (cached) {
+    return [...cached];
+  }
+
+  const existingPromise = supportedModelsInFlight.get(trimmedKey);
+  if (existingPromise) {
+    return existingPromise.then((list) => [...list]);
+  }
+
+  const requestPromise = (async (): Promise<string[]> => {
+    const collected: string[] = [];
+    let pageToken = '';
+
+    for (let page = 0; page < 5; page += 1) {
+      const baseUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmedKey)}`;
+      const url = pageToken
+        ? `${baseUrl}&pageToken=${encodeURIComponent(pageToken)}`
+        : baseUrl;
+
+      const controller = new AbortController();
+      const timerId = setTimeout(() => controller.abort(), LIST_MODELS_TIMEOUT_MS);
+
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method: 'GET',
+          signal: controller.signal,
+        });
+      } catch (err: unknown) {
+        if (controller.signal.aborted) {
+          throw new Error(`LIST_MODELS_TIMEOUT:${LIST_MODELS_TIMEOUT_MS}ms`);
+        }
+        throw err;
+      } finally {
+        clearTimeout(timerId);
+      }
+
+      let data: ListModelsApiResponse | null = null;
+      try {
+        data = (await response.json()) as ListModelsApiResponse;
+      } catch {
+        data = null;
+      }
+
+      if (!response.ok) {
+        const apiMsg =
+          typeof data?.error?.message === 'string' && data.error.message.trim().length > 0
+            ? data.error.message.trim()
+            : `HTTP ${response.status}`;
+        const httpErr = new Error(apiMsg) as Error & { status?: number };
+        httpErr.status = response.status;
+        throw httpErr;
+      }
+
+      const models = Array.isArray(data?.models) ? data.models : [];
+      for (const item of models) {
+        const methods = Array.isArray(item.supportedGenerationMethods)
+          ? item.supportedGenerationMethods
+          : [];
+        if (!methods.includes('generateContent')) {
+          continue;
+        }
+        if (typeof item.name !== 'string') {
+          continue;
+        }
+        const cleaned = item.name.replace(/^models\//i, '').trim();
+        if (cleaned) {
+          collected.push(cleaned);
+        }
+      }
+
+      if (typeof data?.nextPageToken === 'string' && data.nextPageToken.trim().length > 0) {
+        pageToken = data.nextPageToken.trim();
+      } else {
+        break;
+      }
+    }
+
+    const uniqueModels = dedupeModels(collected);
+    if (supportedModelsCache.size >= 10) {
+      supportedModelsCache.clear();
+    }
+    supportedModelsCache.set(trimmedKey, uniqueModels);
+    return uniqueModels;
+  })();
+
+  supportedModelsInFlight.set(trimmedKey, requestPromise);
+  try {
+    const result = await requestPromise;
+    return [...result];
+  } finally {
+    supportedModelsInFlight.delete(trimmedKey);
+  }
+}
+
+export function resolveModelChain(mode: AiMode, availableModels: string[]): string[] {
+  const normalizedAvailable = dedupeModels(availableModels);
+  if (normalizedAvailable.length === 0) {
+    return [...AI_MODEL_CHAINS[mode]];
+  }
+
+  const keywords = AI_MODEL_PRIORITY_KEYWORDS[mode];
+  const matched: string[] = [];
+
+  for (const keyword of keywords) {
+    const lowerKw = keyword.toLowerCase();
+    const candidates = normalizedAvailable
+      .filter((modelId) => {
+        const lower = modelId.toLowerCase();
+        return lower.includes(lowerKw) && !isSpecializedNonTextModel(modelId, keyword);
+      })
+      .sort((a, b) => {
+        const rankDiff = rankKeywordMatch(a, keyword) - rankKeywordMatch(b, keyword);
+        if (rankDiff !== 0) return rankDiff;
+        if (a.length !== b.length) return a.length - b.length;
+        return a.localeCompare(b);
+      });
+
+    matched.push(...candidates);
+  }
+
+  const uniqueMatched = dedupeModels(matched);
+  if (uniqueMatched.length > 0) {
+    return uniqueMatched;
+  }
+
+  const secondaryKeywords = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'];
+  const secondaryMatched: string[] = [];
+  for (const keyword of secondaryKeywords) {
+    const lowerKw = keyword.toLowerCase();
+    const candidates = normalizedAvailable
+      .filter((modelId) => {
+        const lower = modelId.toLowerCase();
+        return (
+          lower.includes(lowerKw) &&
+          !isSpecializedNonTextModel(modelId, keyword) &&
+          !isDeprecatedModelId(modelId)
+        );
+      })
+      .sort((a, b) => {
+        const rankDiff = rankKeywordMatch(a, keyword) - rankKeywordMatch(b, keyword);
+        if (rankDiff !== 0) return rankDiff;
+        return a.localeCompare(b);
+      });
+    secondaryMatched.push(...candidates);
+  }
+
+  const uniqueSecondary = dedupeModels(secondaryMatched);
+  if (uniqueSecondary.length > 0) {
+    return uniqueSecondary;
+  }
+
+  return [...AI_MODEL_CHAINS[mode]];
+}
+
+export async function fetchSupportedModelsViaServer(): Promise<string[]> {
+  if (isGithubPagesHost() || backendUnavailable) {
+    return [];
+  }
+  const response = await fetch('/api/ai/models', { method: 'GET' });
+  if (response.status === 404 || response.status === 405) {
+    backendUnavailable = true;
+    return [];
+  }
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    const serverError =
+      typeof data === 'object' &&
+      data !== null &&
+      'error' in data &&
+      typeof (data as { error: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : undefined;
+    throw buildVietnameseHttpError(response.status, serverError);
+  }
+  if (
+    typeof data === 'object' &&
+    data !== null &&
+    'models' in data &&
+    Array.isArray((data as { models: unknown }).models)
+  ) {
+    return dedupeModels(
+      (data as { models: unknown[] }).models.filter((item): item is string => typeof item === 'string')
+    );
+  }
+  return [];
+}
 
 export function saveTrimmedApiKey(rawKey: string): void {
   setStoredApiKey(rawKey.trim());
@@ -153,15 +459,11 @@ function resolveAiMode(mode?: AiMode): AiMode {
   return getStoredAiMode();
 }
 
-function getModelTimeoutMs(modelName: string, overrideTimeoutMs?: number): number {
+function getModeTimeoutMs(mode: AiMode, overrideTimeoutMs?: number): number {
   if (typeof overrideTimeoutMs === 'number' && overrideTimeoutMs > 0) {
     return overrideTimeoutMs;
   }
-  const lower = modelName.toLowerCase();
-  if (lower.includes('flash-lite') || lower.includes('lite')) {
-    return FAST_MODEL_TIMEOUT_MS;
-  }
-  return ADVANCED_MODEL_TIMEOUT_MS;
+  return mode === 'fast' ? FAST_MODE_TIMEOUT_MS : ADVANCED_DEEP_MODE_TIMEOUT_MS;
 }
 
 function getErrorStatus(err: unknown): number {
@@ -169,6 +471,12 @@ function getErrorStatus(err: unknown): number {
     const record = err as Record<string, unknown>;
     if (typeof record.status === 'number') return record.status;
     if (typeof record.statusCode === 'number') return record.statusCode;
+    if (typeof record.code === 'number') return record.code;
+    if (typeof record.error === 'object' && record.error !== null) {
+      const nested = record.error as Record<string, unknown>;
+      if (typeof nested.code === 'number') return nested.code;
+      if (typeof nested.status === 'number') return nested.status;
+    }
   }
   return 0;
 }
@@ -207,6 +515,7 @@ function shouldJumpToNextModel(err: unknown): boolean {
     status === 503 ||
     status === 504 ||
     status === 502 ||
+    status === 500 ||
     status === 404 ||
     status === 400
   ) {
@@ -219,10 +528,12 @@ function shouldJumpToNextModel(err: unknown): boolean {
     msg.includes('timeout') ||
     msg.includes('timed out') ||
     msg.includes('abort') ||
+    msg.includes('deadline_exceeded') ||
     msg.includes('429') ||
     msg.includes('503') ||
     msg.includes('504') ||
     msg.includes('502') ||
+    msg.includes('500') ||
     msg.includes('404') ||
     msg.includes('400') ||
     msg.includes('rate limit') ||
@@ -230,9 +541,68 @@ function shouldJumpToNextModel(err: unknown): boolean {
     msg.includes('resource_exhausted') ||
     msg.includes('overloaded') ||
     msg.includes('unavailable') ||
+    msg.includes('not_found') ||
     msg.includes('not found') ||
+    msg.includes('internal') ||
     msg.includes('network') ||
     msg.includes('fetch')
+  );
+}
+
+function summarizeModelErrorReason(err: unknown): string {
+  const status = getErrorStatus(err);
+  const msg = getErrorMessage(err).toLowerCase();
+
+  if (
+    msg.includes('ai_model_timeout') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('abort') ||
+    msg.includes('deadline_exceeded')
+  ) {
+    return 'timeout';
+  }
+  if (status === 404 || msg.includes('not_found') || msg.includes('not found') || msg.includes('404')) {
+    return '404';
+  }
+  if (
+    status === 429 ||
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('rate limit')
+  ) {
+    return '429';
+  }
+  if (status === 503 || msg.includes('503') || msg.includes('unavailable') || msg.includes('overloaded')) {
+    return '503';
+  }
+  if (status === 504 || msg.includes('504')) {
+    return '504';
+  }
+  if (status === 502 || msg.includes('502')) {
+    return '502';
+  }
+  if (status === 400 || msg.includes('400')) {
+    return '400';
+  }
+  if (msg.includes('ai_empty_response')) {
+    return 'phản hồi rỗng';
+  }
+  if (status > 0) {
+    return `lỗi ${status}`;
+  }
+  return 'lỗi mạng';
+}
+
+function buildAllModelsFailedError(failedAttempts: readonly ModelAttemptFailure[]): Error {
+  const triedSummary = failedAttempts
+    .map((item) => `${item.model} (${item.reason})`)
+    .join(', ');
+  return new Error(
+    triedSummary
+      ? `Tất cả model AI đều thất bại. Đã thử: ${triedSummary}.`
+      : 'Không thể kết nối tới các model Gemini. Vui lòng thử lại sau.'
   );
 }
 
@@ -416,11 +786,24 @@ async function callBrowserGeminiText(
   }
 
   const mode: AiMode = isValidAiMode(options.mode) ? options.mode : 'fast';
-  const baseChain = AI_MODEL_CHAINS[mode];
+
+  let availableModels: string[] = [];
+  try {
+    availableModels = await fetchSupportedGenerateModels(apiKey);
+  } catch (err: unknown) {
+    if (isInvalidApiKeyError(err)) {
+      throw new Error('Gemini API Key cá nhân không hợp lệ. Vui lòng kiểm tra lại trong mục Cài đặt.');
+    }
+    console.warn(
+      `Không thể lấy danh sách ListModels (${getErrorMessage(err)}), chuyển sang danh sách model dự phòng.`
+    );
+  }
+
+  const resolvedChain = resolveModelChain(mode, availableModels);
   const customModel = options.allowCustomModelOverride ? getStoredModelId().trim() : '';
-  const modelsToTry = customModel
-    ? [customModel, ...baseChain.filter((m) => m !== customModel)]
-    : baseChain;
+  const modelsToTry = dedupeModels(
+    customModel ? [customModel, ...resolvedChain] : resolvedChain
+  );
 
   const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
   const baseConfig: GenerateContentConfig = {
@@ -431,11 +814,11 @@ async function callBrowserGeminiText(
   };
 
   const startedAt = Date.now();
-  let lastError: unknown = null;
+  const failedAttempts: ModelAttemptFailure[] = [];
 
   for (let idx = 0; idx < modelsToTry.length; idx += 1) {
     const modelName = modelsToTry[idx];
-    const timeoutMs = getModelTimeoutMs(modelName, options.perModelTimeoutMs);
+    const timeoutMs = getModeTimeoutMs(mode, options.perModelTimeoutMs);
 
     try {
       const text = await generateSingleModelWithTimeout(
@@ -453,20 +836,24 @@ async function callBrowserGeminiText(
         fromCache: false,
       };
     } catch (err: unknown) {
-      lastError = err;
       if (isInvalidApiKeyError(err)) {
         throw new Error('Gemini API Key cá nhân không hợp lệ. Vui lòng kiểm tra lại trong mục Cài đặt.');
       }
+
+      const reason = summarizeModelErrorReason(err);
+      failedAttempts.push({ model: modelName, reason });
+
       if (shouldJumpToNextModel(err)) {
+        console.warn(
+          `Model ${modelName} gặp lỗi (${reason}: ${getErrorMessage(err)}), chuyển sang model kế tiếp.`
+        );
         continue;
       }
       throw err;
     }
   }
 
-  throw lastError instanceof Error
-    ? new Error(`Không thể kết nối trực tiếp tới Gemini AI: ${lastError.message}`)
-    : new Error('Không thể kết nối tới các model Gemini. Vui lòng thử lại sau.');
+  throw buildAllModelsFailedError(failedAttempts);
 }
 
 async function callBrowserGeminiFallback(payload: DiagnoseRequest): Promise<DiagnoseResponse> {
